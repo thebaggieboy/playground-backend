@@ -158,7 +158,7 @@ class FinancialModelViewSet(viewsets.ModelViewSet):
             
             # Update model status
             model.is_calculation_in_progress = False
-            model.last_calculated_at = timezone.now()
+            model.last_calculated_at = timezone.now() if not failed_steps else None
             model.calculation_error = ', '.join(failed_steps) if failed_steps else None
             model.save()
             
@@ -228,6 +228,12 @@ class FinancialModelViewSet(viewsets.ModelViewSet):
         GET /api/models/{id}/export_excel/
         """
         model = self.get_object()
+        scenarios = model.scenarios.all()
+        if not scenarios.exists() or scenarios.filter(calculated_statements__isnull=True).exists():
+            return Response(
+                {'detail': 'Run a successful calculation for every scenario before exporting.'},
+                status=status.HTTP_409_CONFLICT
+            )
         
         try:
             from .excel_export import ExcelExporter
@@ -270,6 +276,11 @@ class FinancialModelViewSet(viewsets.ModelViewSet):
                 return Response(
                     {'error': 'No scenarios found for this model'},
                     status=status.HTTP_400_BAD_REQUEST
+                )
+            if not scenario.calculated_statements.exists():
+                return Response(
+                    {'detail': 'Run a successful calculation before exporting.'},
+                    status=status.HTTP_409_CONFLICT
                 )
             
             from .pdf_export import PDFExporter
@@ -693,6 +704,11 @@ class ScenarioViewSet(viewsets.ModelViewSet):
         GET /api/scenarios/{id}/export_excel/
         """
         scenario = self.get_object()
+        if not scenario.calculated_statements.exists():
+            return Response(
+                {'detail': 'Run a successful calculation before exporting.'},
+                status=status.HTTP_409_CONFLICT
+            )
         
         try:
             from .excel_export import ExcelExporter
@@ -722,6 +738,11 @@ class ScenarioViewSet(viewsets.ModelViewSet):
         GET /api/scenarios/{id}/export_pdf/
         """
         scenario = self.get_object()
+        if not scenario.calculated_statements.exists():
+            return Response(
+                {'detail': 'Run a successful calculation before exporting.'},
+                status=status.HTTP_409_CONFLICT
+            )
         
         try:
             from .pdf_export import PDFExporter

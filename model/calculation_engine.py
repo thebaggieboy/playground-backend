@@ -235,6 +235,10 @@ class CalculationEngine:
         funding_mix = debt.debt_percentage + debt.equity_percentage
         if debt.debt_percentage < 0 or debt.equity_percentage < 0 or funding_mix != Decimal("100"):
             raise CalculationInputError("Debt and equity percentages must be non-negative and total 100%.")
+        if debt.offplan_presales_percentage != 0:
+            raise CalculationInputError(
+                "Non-zero off-plan pre-sales cannot be used until the Real Estate pre-sales cash-flow model is implemented."
+            )
         if debt.loan_tenor_years < 1:
             raise CalculationInputError("Debt tenor must be at least one year.")
         if debt.grace_period_months < 0:
@@ -436,8 +440,7 @@ class CalculationEngine:
             absorption_months = Decimal(str(product.sales_absorption_period_months or 24))
 
             if (
-                volume_year_one == 0
-                and self.project_info.industry_sector == "Energy & Power"
+                self.project_info.industry_sector == "Energy & Power"
                 and self.project_info.industry_sub_type == "Solar"
                 and product.unit_of_measure.strip().lower() in {"mwh", "mwh/year", "mwh per year"}
             ):

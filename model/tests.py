@@ -1,6 +1,7 @@
 # tests.py
 from django.test import TestCase
 from django.contrib.auth import get_user_model
+from django.utils import timezone
 from datetime import date
 from types import SimpleNamespace
 from rest_framework.exceptions import ValidationError
@@ -25,7 +26,7 @@ from .calculation_engine import (
     CalculationInputError,
     InvalidIndustryLibraryInputError,
 )
-from .serializers import ProjectInformationSerializer
+from .serializers import DebtFinancingSerializer, ProjectInformationSerializer
 
 User = get_user_model()
 
@@ -73,6 +74,190 @@ class ModelGenerationApiTestCase(TestCase):
         self.assertEqual(save_response.status_code, 200, save_response.data)
         self.assertEqual(save_response.data['id'], scenario_id)
 
+    def test_scenario_save_persists_project_information(self):
+        user = User.objects.create_user(email='project-info@test.com', password='password')
+        client = APIClient()
+        client.force_authenticate(user=user)
+        model_response = client.post(
+            '/api/models/',
+            {'name': 'Project information save test', 'project_type': 'manufacturing'},
+            format='json',
+        )
+        scenario_id = model_response.data['scenarios'][0]['id']
+        model = FinancialModel.objects.get(pk=model_response.data['id'])
+        model.last_calculated_at = timezone.now()
+        model.save(update_fields=['last_calculated_at', 'updated_at'])
+        CalculatedStatement.objects.create(
+            scenario_id=scenario_id,
+            statement_type='is',
+            line_item='Revenue',
+            values_by_period={'2027': '100'},
+        )
+
+        response = client.patch(
+            f'/api/scenarios/{scenario_id}/',
+            {
+                'project_info': {
+                    'project_name': 'Saved plant',
+                    'industry_sector': 'Manufacturing',
+                    'industry_sub_type': 'Fertilizer',
+                    'project_type': 'Greenfield',
+                    'project_commencement_date': '2026-01-01',
+                    'construction_start_date': '2026-01-01',
+                    'construction_duration_months': 12,
+                    'construction_end_date': '2026-12-31',
+                    'operations_start_date': '2027-01-01',
+                    'operations_duration_years': 20,
+                },
+            },
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['project_info']['project_name'], 'Saved plant')
+        partial_response = client.patch(
+            f'/api/scenarios/{scenario_id}/',
+            {'project_info': {'project_name': 'Updated plant'}},
+            format='json',
+        )
+        self.assertEqual(partial_response.status_code, 200, partial_response.data)
+        self.assertEqual(partial_response.data['project_info']['project_name'], 'Updated plant')
+        self.assertEqual(partial_response.data['project_info']['industry_sector'], 'Manufacturing')
+        model.refresh_from_db()
+        self.assertIsNone(model.last_calculated_at)
+        self.assertFalse(Scenario.objects.get(pk=scenario_id).calculated_statements.exists())
+        detail_response = client.get(f'/api/scenarios/{scenario_id}/')
+        self.assertFalse(detail_response.data['has_calculated_results'])
+
+    def test_project_info_partial_patch_without_existing_record_returns_validation_error(self):
+        user = User.objects.create_user(email='project-info-partial@test.com', password='password')
+        client = APIClient()
+        client.force_authenticate(user=user)
+        model_response = client.post(
+            '/api/models/',
+            {'name': 'Incomplete project info test', 'project_type': 'manufacturing'},
+            format='json',
+        )
+        scenario_id = model_response.data['scenarios'][0]['id']
+
+        response = client.patch(
+            f'/api/scenarios/{scenario_id}/',
+            {'project_info': {'project_name': 'Only a name'}},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('industry_sector', response.data)
+        self.assertIn('construction_duration_months', response.data)
+        scenario = Scenario.objects.get(pk=scenario_id)
+        with self.assertRaises(ProjectInformation.DoesNotExist):
+            _ = scenario.project_info
+
+    def test_project_info_save_round_trips_for_all_ui_sectors(self):
+        user = User.objects.create_user(email='all-sectors-save@test.com', password='password')
+        client = APIClient()
+        client.force_authenticate(user=user)
+        sectors = (
+            ('Mining and Natural Resources', 'Exploration'),
+            ('Technology', 'SaaS'),
+            ('Other', 'Custom'),
+            ('Energy & Power', 'Solar'),
+            ('Oil & Gas', 'Upstream (E&P)'),
+            ('Infrastructure', 'Roads & Bridges'),
+            ('Healthcare', 'Hospital'),
+            ('Agriculture', 'Crop Farming'),
+            ('Real Estate', 'Residential'),
+            ('Manufacturing', 'Fertilizer'),
+        )
+
+        for index, (sector, sub_type) in enumerate(sectors):
+            with self.subTest(sector=sector):
+                model_response = client.post(
+                    '/api/models/',
+                    {'name': f'{sector} save test {index}', 'project_type': 'general'},
+                    format='json',
+                )
+                self.assertEqual(model_response.status_code, 201, model_response.data)
+                scenario_id = model_response.data['scenarios'][0]['id']
+                payload = {
+                    'project_info': {
+                        'project_name': f'{sector} test project',
+                        'industry_sector': sector,
+                        'industry_sub_type': sub_type,
+                        'project_type': 'Greenfield',
+                        'project_commencement_date': '2026-01-01',
+                        'construction_start_date': '2026-01-01',
+                        'construction_duration_months': 24,
+                        'construction_end_date': '2027-12-31',
+                        'operations_start_date': '2028-01-01',
+                        'operations_duration_years': 20,
+                    }
+                }
+                save_response = client.patch(
+                    f'/api/scenarios/{scenario_id}/',
+                    payload,
+                    format='json',
+                )
+                self.assertEqual(save_response.status_code, 200, save_response.data)
+                reload_response = client.get(f'/api/scenarios/{scenario_id}/')
+                self.assertEqual(reload_response.status_code, 200, reload_response.data)
+                self.assertEqual(reload_response.data['project_info']['industry_sector'], sector)
+
+    def test_debt_financing_rejects_incomplete_equity_and_debt_mix(self):
+        serializer = DebtFinancingSerializer(data={
+            'equity_percentage': '23.9',
+            'debt_percentage': '43.0',
+            'base_rate_value': '5.0',
+            'interest_margin_spread': '3.5',
+            'loan_tenor_years': 15,
+            'upfront_fees_pct': '2.0',
+            'commitment_fee_pct': '0.5',
+        })
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn('debt_percentage', serializer.errors)
+        self.assertIn('total 100%', str(serializer.errors))
+
+    def test_excel_exports_require_calculated_outputs(self):
+        user = User.objects.create_user(email='export-gate@test.com', password='password')
+        client = APIClient()
+        client.force_authenticate(user=user)
+        model_response = client.post(
+            '/api/models/',
+            {'name': 'Export gate test', 'project_type': 'manufacturing'},
+            format='json',
+        )
+        model_id = model_response.data['id']
+        scenario_id = model_response.data['scenarios'][0]['id']
+
+        scenario_export = client.get(f'/api/scenarios/{scenario_id}/export_excel/')
+        scenario_pdf_export = client.get(f'/api/scenarios/{scenario_id}/export_pdf/')
+        model_export = client.get(f'/api/models/{model_id}/export_excel/')
+        model_pdf_export = client.get(f'/api/models/{model_id}/export_pdf/')
+
+        self.assertEqual(scenario_export.status_code, 409, scenario_export.data)
+        self.assertEqual(scenario_pdf_export.status_code, 409, scenario_pdf_export.data)
+        self.assertEqual(model_export.status_code, 409, model_export.data)
+        self.assertEqual(model_pdf_export.status_code, 409, model_pdf_export.data)
+
+    def test_failed_model_calculation_does_not_mark_model_calculated(self):
+        user = User.objects.create_user(email='failed-calculation@test.com', password='password')
+        client = APIClient()
+        client.force_authenticate(user=user)
+        model_response = client.post(
+            '/api/models/',
+            {'name': 'Failed calculation test', 'project_type': 'manufacturing'},
+            format='json',
+        )
+
+        response = client.post(f"/api/models/{model_response.data['id']}/calculate/", format='json')
+        model = FinancialModel.objects.get(pk=model_response.data['id'])
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['status'], 'partial')
+        self.assertIsNone(model.last_calculated_at)
+        self.assertIsNotNone(model.calculation_error)
+
     def test_project_information_api_rejects_invalid_calendar_assumptions(self):
         project_info = ProjectInformationSerializer()
 
@@ -84,6 +269,11 @@ class ModelGenerationApiTestCase(TestCase):
 
         self.assertEqual(project_info.validate_days_in_year(366), 366)
         self.assertEqual(project_info.validate_hours_in_day(24), 24)
+
+    def test_project_information_validation_without_initial_data_is_safe(self):
+        serializer = ProjectInformationSerializer()
+
+        self.assertEqual(serializer.validate({}), {})
 
 
 class CalculationEngineTestCase(TestCase):
@@ -230,6 +420,14 @@ class CalculationEngineTestCase(TestCase):
         )
 
         project_info = self.scenario.project_info
+        debt_financing = self.scenario.debt_financing
+        debt_financing.offplan_presales_percentage = 10
+        debt_financing.save(update_fields=["offplan_presales_percentage"])
+        with self.assertRaisesRegex(CalculationInputError, "off-plan pre-sales cannot be used"):
+            CalculationEngine().calculate_scenario(self.scenario, user=self.user, save_results=False)
+        debt_financing.offplan_presales_percentage = 0
+        debt_financing.save(update_fields=["offplan_presales_percentage"])
+
         project_info.days_in_year = 367
         project_info.save(update_fields=["days_in_year"])
         with self.assertRaisesRegex(CalculationInputError, "Days in year must be either 365 or 366"):
@@ -324,7 +522,6 @@ class CalculationEngineTestCase(TestCase):
         self.assertEqual(serialized["industry_library_schema"]["project"][0]["id"], "p50Yield")
 
     def test_library_numeric_values_require_a_source_record(self):
-        serializer = ProjectInformationSerializer()
         serializer = ProjectInformationSerializer(data={
             "industry_sector": "Energy & Power",
             "industry_sub_type": "Solar",
@@ -336,7 +533,16 @@ class CalculationEngineTestCase(TestCase):
             },
         })
         with self.assertRaises(ValidationError):
-            serializer.validate({})
+            serializer.validate({
+                "industry_sector": "Energy & Power",
+                "industry_sub_type": "Solar",
+                "industry_library_inputs": {
+                    "Energy & Power:Solar:project": {"p50Yield": "1250"}
+                },
+                "industry_library_schema": {
+                    "project": [{"id": "p50Yield", "type": "number"}]
+                },
+            })
 
     def test_solar_p50_yield_supplies_missing_mwh_revenue_volume(self):
         engine = CalculationEngine()
@@ -368,7 +574,7 @@ class CalculationEngineTestCase(TestCase):
         revenue = engine._calculate_revenue()
         self.assertEqual(revenue["Solar generation"]["2026"], 62500)
 
-    def test_core_revenue_volume_remains_authoritative_over_p50(self):
+    def test_solar_p50_yield_overrides_manual_revenue_volume(self):
         engine = CalculationEngine()
         engine.periods = ["2026"]
         engine.project_info = SimpleNamespace(
@@ -396,7 +602,7 @@ class CalculationEngineTestCase(TestCase):
             )
         ]
         revenue = engine._calculate_revenue()
-        self.assertEqual(revenue["Solar generation"]["2026"], 50000)
+        self.assertEqual(revenue["Solar generation"]["2026"], 62500)
 
     def test_invalid_solar_p50_value_is_not_converted_to_zero_revenue(self):
         engine = CalculationEngine()

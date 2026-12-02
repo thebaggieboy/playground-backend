@@ -6,6 +6,7 @@ Supports complete input/output serialization for 170+ variables
 from rest_framework import serializers
 from decimal import Decimal, InvalidOperation
 from datetime import date
+from django.db import transaction
 import math
 from .models import (
     FinancialModel, Scenario, ProjectInformation, MacroAssumptions,
@@ -66,12 +67,24 @@ class ProjectInformationSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         attrs = super().validate(attrs)
-        data = self.initial_data
-        industry = data.get("industry_sector", attrs.get("industry_sector", ""))
-        sub_type = data.get("industry_sub_type", attrs.get("industry_sub_type", ""))
+        instance = self.instance
+        industry = attrs.get(
+            "industry_sector",
+            instance.industry_sector if instance is not None else "",
+        )
+        sub_type = attrs.get(
+            "industry_sub_type",
+            instance.industry_sub_type if instance is not None else "",
+        )
         scope_prefix = f"{industry}:{sub_type}:"
-        inputs = data.get("industry_library_inputs", attrs.get("industry_library_inputs", {}))
-        schema = data.get("industry_library_schema", attrs.get("industry_library_schema", {}))
+        inputs = attrs.get(
+            "industry_library_inputs",
+            instance.industry_library_inputs if instance is not None else {},
+        )
+        schema = attrs.get(
+            "industry_library_schema",
+            instance.industry_library_schema if instance is not None else {},
+        )
 
         if not isinstance(inputs, dict) or not isinstance(schema, dict):
             return attrs
@@ -106,6 +119,10 @@ class ProjectInformationSerializer(serializers.ModelSerializer):
                             {f"industry_library_inputs.{scope}.{field_id}": "Value must be finite."}
                         )
                     bounds = definition.get("validation", {})
+                    if not isinstance(bounds, dict):
+                        raise serializers.ValidationError(
+                            {f"industry_library_schema.{domain}.{field_id}.validation": "Validation rules must be an object."}
+                        )
                     if "minimum" in bounds and number < Decimal(str(bounds["minimum"])):
                         raise serializers.ValidationError(
                             {f"industry_library_inputs.{scope}.{field_id}": f"Value must be at least {bounds['minimum']}."}
@@ -224,7 +241,10 @@ class CapitalExpenditureSerializer(serializers.ModelSerializer):
     
     def get_interest_during_construction(self, obj):
         """Estimate IDC based on construction loan rate and duration"""
-        if not obj.capitalize_interest or not obj.construction_loan_interest_rate:
+        if (
+            not obj.capitalize_interest
+            or obj.construction_loan_interest_rate in (None, 0)
+        ):
             return 0
         
         # Simplified IDC calculation
@@ -234,9 +254,9 @@ class CapitalExpenditureSerializer(serializers.ModelSerializer):
         # Get construction duration from project info (if available)
         try:
             construction_months = obj.scenario.project_info.construction_duration_months
-            construction_years = Decimal(construction_months) / 12
-        except:
-            construction_years = Decimal('3')  # Default 3 years
+        except ProjectInformation.DoesNotExist:
+            return None
+        construction_years = Decimal(construction_months) / 12
         
         avg_balance = total_capex * Decimal('0.5')
         idc = avg_balance * obj.construction_loan_interest_rate / 100 * construction_years
@@ -246,7 +266,10 @@ class CapitalExpenditureSerializer(serializers.ModelSerializer):
     def get_total_development_cost(self, obj):
         """Total CAPEX + IDC"""
         total_capex = Decimal(str(self.get_total_capex(obj)))
-        idc = Decimal(str(self.get_interest_during_construction(obj)))
+        interest = self.get_interest_during_construction(obj)
+        if interest is None:
+            return None
+        idc = Decimal(str(interest))
         return float(total_capex + idc)
 
 
@@ -265,23 +288,59 @@ class DebtFinancingSerializer(serializers.ModelSerializer):
         return float(obj.base_rate_value + obj.interest_margin_spread)
     
     def get_total_project_cost(self, obj):
-        """Get from CAPEX total development cost"""
+        """Return the CAPEX basis used by the calculation engine for funding amounts."""
         try:
             capex = obj.scenario.capital_expenditure
-            capex_serializer = CapitalExpenditureSerializer(capex)
-            return capex_serializer.get_total_development_cost(capex)
-        except:
-            return 0
+        except CapitalExpenditure.DoesNotExist:
+            return None
+        return CapitalExpenditureSerializer(capex).get_total_capex(capex)
     
     def get_equity_amount(self, obj):
         """Calculate equity amount from percentage"""
-        total_cost = Decimal(str(self.get_total_project_cost(obj)))
+        project_cost = self.get_total_project_cost(obj)
+        if project_cost is None:
+            return None
+        total_cost = Decimal(str(project_cost))
         return float(total_cost * obj.equity_percentage / 100)
     
     def get_debt_amount(self, obj):
         """Calculate debt amount from percentage"""
-        total_cost = Decimal(str(self.get_total_project_cost(obj)))
+        project_cost = self.get_total_project_cost(obj)
+        if project_cost is None:
+            return None
+        total_cost = Decimal(str(project_cost))
         return float(total_cost * obj.debt_percentage / 100)
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        instance = self.instance
+        equity = attrs.get(
+            "equity_percentage",
+            instance.equity_percentage if instance is not None else None,
+        )
+        debt = attrs.get(
+            "debt_percentage",
+            instance.debt_percentage if instance is not None else None,
+        )
+        if equity is not None and debt is not None:
+            if equity < 0 or debt < 0:
+                raise serializers.ValidationError(
+                    {"equity_percentage": "Funding percentages cannot be negative."}
+                )
+            if equity + debt != Decimal("100"):
+                raise serializers.ValidationError({
+                    "debt_percentage": "Equity and debt percentages must total 100%."
+                })
+
+        presales = attrs.get(
+            "offplan_presales_percentage",
+            instance.offplan_presales_percentage if instance is not None else None,
+        )
+        if presales is not None and not Decimal("0") <= presales <= Decimal("100"):
+            raise serializers.ValidationError({
+                "offplan_presales_percentage": "Pre-sales percentage must be between 0% and 100%."
+            })
+        return attrs
 
 
 class TaxAssumptionsSerializer(serializers.ModelSerializer):
@@ -329,6 +388,7 @@ class ScenarioDetailSerializer(serializers.ModelSerializer):
     Complete scenario with all input categories
     Used for GET requests to retrieve all data
     """
+    has_calculated_results = serializers.SerializerMethodField()
     project_info = ProjectInformationSerializer(required=False)
     model_id = serializers.IntegerField(source='model.id', read_only=True)
     macro_assumptions = MacroAssumptionsSerializer(required=False)
@@ -346,11 +406,15 @@ class ScenarioDetailSerializer(serializers.ModelSerializer):
         model = Scenario
         fields = [
             'id', 'model_id', 'name', 'scenario_type', 'is_active', 'created_at',
+            'has_calculated_results',
             'project_info', 'macro_assumptions', 'revenue_products',
             'operating_expenses', 'capital_expenditure', 'debt_financing',
             'tax_assumptions', 'working_capital', 'depreciation_schedules',
             'dividend_policy', 'exit_valuation'
         ]
+
+    def get_has_calculated_results(self, obj):
+        return obj.calculated_statements.exists()
 
 
 class ScenarioCreateUpdateSerializer(serializers.ModelSerializer):
@@ -379,7 +443,34 @@ class ScenarioCreateUpdateSerializer(serializers.ModelSerializer):
             'tax_assumptions', 'working_capital', 'depreciation_schedules',
             'dividend_policy', 'exit_valuation'
         ]
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        debt_data = attrs.get("debt_financing", {})
+        presales = debt_data.get("offplan_presales_percentage")
+        if presales is None and self.instance is not None and "debt_financing" not in attrs:
+            try:
+                presales = self.instance.debt_financing.offplan_presales_percentage
+            except DebtFinancing.DoesNotExist:
+                pass
+
+        project_info_data = attrs.get("project_info", {})
+        sector = project_info_data.get("industry_sector")
+        if sector is None and self.instance is not None:
+            try:
+                sector = self.instance.project_info.industry_sector
+            except ProjectInformation.DoesNotExist:
+                sector = None
+
+        if presales not in (None, Decimal("0")) and sector != "Real Estate":
+            raise serializers.ValidationError({
+                "debt_financing": {
+                    "offplan_presales_percentage": "Off-plan pre-sales are only supported for Real Estate projects."
+                }
+            })
+        return attrs
     
+    @transaction.atomic
     def create(self, validated_data):
         """Handle nested creation of all input categories"""
         # Extract nested data
@@ -434,8 +525,17 @@ class ScenarioCreateUpdateSerializer(serializers.ModelSerializer):
         
         return scenario
     
+    @transaction.atomic
     def update(self, instance, validated_data):
         """Handle nested updates"""
+        input_fields = {
+            'project_info', 'macro_assumptions', 'revenue_products',
+            'operating_expenses', 'capital_expenditure', 'debt_financing',
+            'tax_assumptions', 'working_capital', 'depreciation_schedules',
+            'dividend_policy', 'exit_valuation',
+        }
+        inputs_changed = bool(input_fields.intersection(validated_data))
+
         # Update nested OneToOne fields
         one_to_one_fields = {
             'project_info': (ProjectInformation, ProjectInformationSerializer),
@@ -459,8 +559,12 @@ class ScenarioCreateUpdateSerializer(serializers.ModelSerializer):
                         setattr(nested_instance, attr, value)
                     nested_instance.save()
                 except model_class.DoesNotExist:
-                    # Create new
-                    model_class.objects.create(scenario=instance, **nested_data)
+                    nested_serializer = serializer_class(
+                        data=nested_data,
+                        context=self.context,
+                    )
+                    nested_serializer.is_valid(raise_exception=True)
+                    nested_serializer.save(scenario=instance)
         
         # Handle many-to-many like fields (revenue_products, depreciation_schedules)
         if 'revenue_products' in validated_data:
@@ -481,6 +585,13 @@ class ScenarioCreateUpdateSerializer(serializers.ModelSerializer):
             setattr(instance, attr, value)
         instance.save()
         
+        if inputs_changed:
+            instance.calculated_statements.all().delete()
+            FinancialModel.objects.filter(pk=instance.model_id).update(
+                last_calculated_at=None,
+                calculation_error=None,
+            )
+
         return instance
 
 
