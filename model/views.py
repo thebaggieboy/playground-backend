@@ -156,17 +156,30 @@ class FinancialModelViewSet(viewsets.ModelViewSet):
                     failed_steps.append(scenario.name)
                     results[scenario.name] = {'error': str(scenario_err)}
             
-            # Update model status
+            # Update model status (keep last_calculated_at intact if any scenario failed)
             model.is_calculation_in_progress = False
-            model.last_calculated_at = timezone.now() if not failed_steps else None
+            if not failed_steps:
+                model.last_calculated_at = timezone.now()
             model.calculation_error = ', '.join(failed_steps) if failed_steps else None
             model.save()
             
+            if failed_steps:
+                error_text = '; '.join(
+                    f"{name}: {results[name].get('error', 'Unknown calculation error')}"
+                    for name in failed_steps
+                )
+                return Response({
+                    'status': 'error',
+                    'message': error_text,
+                    'results': results,
+                    'failed_steps': failed_steps,
+                }, status=status.HTTP_400_BAD_REQUEST)
+
             return Response({
-                'status': 'success' if not failed_steps else 'partial',
-                'message': 'Model calculated successfully' if not failed_steps else f'{len(failed_steps)} scenario(s) had errors',
+                'status': 'success',
+                'message': 'Model calculated successfully',
                 'results': results,
-                'failed_steps': failed_steps,  # #11 — surfaced to frontend
+                'failed_steps': [],
             }, status=status.HTTP_200_OK)
             
         except Exception as e:

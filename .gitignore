@@ -1,5 +1,9 @@
 /venv/
 venv
-venv
 *venv
- 
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+db_check.txt

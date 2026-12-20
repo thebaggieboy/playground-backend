@@ -124,10 +124,11 @@ class ModelGenerationApiTestCase(TestCase):
         self.assertEqual(partial_response.data['project_info']['project_name'], 'Updated plant')
         self.assertEqual(partial_response.data['project_info']['industry_sector'], 'Manufacturing')
         model.refresh_from_db()
-        self.assertIsNone(model.last_calculated_at)
-        self.assertFalse(Scenario.objects.get(pk=scenario_id).calculated_statements.exists())
+        # BE-4: saving inputs retains the last good results and timestamp until a new run succeeds.
+        self.assertIsNotNone(model.last_calculated_at)
+        self.assertTrue(Scenario.objects.get(pk=scenario_id).calculated_statements.exists())
         detail_response = client.get(f'/api/scenarios/{scenario_id}/')
-        self.assertFalse(detail_response.data['has_calculated_results'])
+        self.assertTrue(detail_response.data['has_calculated_results'])
 
     def test_project_info_partial_patch_without_existing_record_returns_validation_error(self):
         user = User.objects.create_user(email='project-info-partial@test.com', password='password')
@@ -253,8 +254,10 @@ class ModelGenerationApiTestCase(TestCase):
         response = client.post(f"/api/models/{model_response.data['id']}/calculate/", format='json')
         model = FinancialModel.objects.get(pk=model_response.data['id'])
 
-        self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(response.data['status'], 'partial')
+        # BE-2: failed calculation returns HTTP 400 with explicit error text.
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(response.data['status'], 'error')
+        self.assertIn('Complete the required model sections', response.data['message'])
         self.assertIsNone(model.last_calculated_at)
         self.assertIsNotNone(model.calculation_error)
 
@@ -274,6 +277,206 @@ class ModelGenerationApiTestCase(TestCase):
         serializer = ProjectInformationSerializer()
 
         self.assertEqual(serializer.validate({}), {})
+
+    def test_fertilizer_frontend_payload_round_trip_and_failure_preserves_results(self):
+        user = User.objects.create_user(email='fert-e2e@test.com', password='password')
+        client = APIClient()
+        client.force_authenticate(user=user)
+
+        create_res = client.post(
+            '/api/models/',
+            {'name': 'Fertilizer E2E', 'project_type': 'manufacturing'},
+            format='json',
+        )
+        self.assertEqual(create_res.status_code, 201, create_res.data)
+        model_id = create_res.data['id']
+        scenario_id = create_res.data['scenarios'][0]['id']
+
+        payload = {
+            'project_info': {
+                'project_name': 'Fertilizer Plant E2E',
+                'industry_sector': 'Manufacturing',
+                'industry_sub_type': 'Fertilizer',
+                'project_type': 'Greenfield',
+                'project_commencement_date': '2025-01-01',
+                'construction_start_date': '2025-01-01',
+                'construction_duration_months': 60,
+                'construction_end_date': '2029-12-31',
+                'operations_start_date': '2030-01-01',
+                'operations_duration_years': 10,
+                'total_capacity': 1000,
+                'capacity_unit': 'tonnes/year',
+            },
+            'macro_assumptions': {
+                'reporting_currency': 'USD',
+                'exchange_rate_local_per_usd': 1500,
+                'base_year': 2025,
+                'periodicity': 'Annually',
+                'number_of_years': 12,
+                'local_inflation_rate': 10,
+                'foreign_inflation_rate': 2.5,
+                'longterm_target_inflation': 9,
+                'revenue_opex_escalation_usd': 2.5,
+                'discount_rate_wacc': 10,
+                'risk_free_rate': 4,
+                'benchmark_rate_value': 5,
+                'terminal_growth_rate': 2,
+                'contingency_buffer': 5,
+            },
+            'revenue_products': [
+                {
+                    'product_order': 1,
+                    'product_name': 'Urea',
+                    'unit_of_measure': 'tonnes',
+                    'year_1_sales_volume': 100000,
+                    'unit_price_year_1': 500,
+                    'volume_growth_rate': 0,
+                    'price_escalation_rate': 2,
+                }
+            ],
+            'operating_expenses': {
+                'variable_cost_pct_revenue': 25,
+                'total_headcount': 50,
+                'average_annual_salary': 20000,
+                'salary_escalation_rate': 2,
+                'benefits_payroll_tax_pct': 10,
+                'power_electricity_cost_annual': 500000,
+                'water_gas_utilities_annual': 200000,
+                'utilities_escalation_rate': 2,
+                'regular_maintenance_pct_revenue': 2,
+                'insurance_annual': 100000,
+                'marketing_sales_pct_revenue': 1,
+                'administrative_expenses_annual': 200000,
+                'rent_facilities_annual': 0,
+                'technology_software_annual': 50000,
+                'professional_fees_annual': 50000,
+                'payables_days_dpo': 30,
+            },
+            'capital_expenditure': {
+                'land_cost': 10000000,
+                'construction_building_cost': 20000000,
+                'equipment_machinery_cost': 60000000,
+                'ffe_cost': 10000000,
+                'contingency_pct': 0,
+                'professional_fees_pct': 0,
+                'permits_approvals_pct': 0,
+                'vat_on_construction_pct': 0,
+                'construction_loan_interest_rate': 8,
+                'construction_drawdown_schedule': [20, 20, 20, 20, 20],
+                'replacement_capex_pct_revenue': 0,
+                'expansion_capex': 0,
+            },
+            'debt_financing': {
+                'equity_percentage': 40,
+                'debt_percentage': 60,
+                'offplan_presales_percentage': None,
+                'interest_rate_type': 'Floating',
+                'base_rate_type': 'MPR',
+                'base_rate_value': 5,
+                'interest_margin_spread': 3,
+                'loan_tenor_years': 8,
+                'grace_period_months': 12,
+                'repayment_type': 'Amortising (Equal Installments)',
+                'dsra_requirement_months': 3,
+                'dsra_funding_source': 'Cash',
+                'upfront_fees_pct': 1.5,
+                'commitment_fee_pct': 0.25,
+            },
+            'tax_assumptions': {
+                'corporate_income_tax_rate': 30,
+                'tax_holiday_years': 5,
+                'education_tax_pct': 3,
+                'tax_loss_carryforward_years': 7,
+                'vat_sales_tax_rate': 7.5,
+                'wht_dividends': 10,
+                'wht_interest': 10,
+                'wht_services': 5,
+                'wht_rent': 10,
+                'initial_allowance_pct': 20,
+                'annual_allowance_pct': 15,
+            },
+            'working_capital': {
+                'initial_wc_pct_year1_opex': 30,
+                'receivables_days_dso': 30,
+                'inventory_days_dio': 30,
+                'payables_days_dpo': 30,
+                'wc_pct_revenue': 0,
+                'minimum_cash_balance': 100000,
+            },
+            'depreciation_schedules': [
+                {'asset_category': 'land', 'depreciation_method': 'straight_line', 'asset_value': 10000000, 'useful_life_years': 0, 'residual_value_pct': 100},
+                {'asset_category': 'buildings', 'depreciation_method': 'straight_line', 'asset_value': 20000000, 'useful_life_years': 40, 'residual_value_pct': 10},
+                {'asset_category': 'equipment', 'depreciation_method': 'straight_line', 'asset_value': 60000000, 'useful_life_years': 15, 'residual_value_pct': 5},
+                {'asset_category': 'ffe', 'depreciation_method': 'straight_line', 'asset_value': 10000000, 'useful_life_years': 7, 'residual_value_pct': 0},
+            ],
+            'exit_valuation': {
+                'exit_year': 10,
+                'exit_multiple_ev_ebitda': 6,
+                'terminal_growth_rate_pct': 2,
+                'discount_rate_npv_pct': 10,
+                'target_irr_pct': 15,
+                'target_equity_irr_pct': 15,
+                'target_project_irr_pct': 15,
+                'payback_period_target_years': 5,
+                'minimum_moic': 1.5,
+                'transaction_costs_pct': 3,
+                'valuation_method': 'Multiple-based',
+            },
+        }
+
+        save_res = client.patch(f'/api/scenarios/{scenario_id}/', payload, format='json')
+        self.assertEqual(save_res.status_code, 200, save_res.data)
+
+        # Round-trip checks for FE-2, FE-3, FE-4, FE-5, FE-8, FE-16, BE-7
+        detail = client.get(f'/api/scenarios/{scenario_id}/').data
+        self.assertEqual(detail['debt_financing']['base_rate_type'], 'MPR')
+        self.assertEqual(detail['debt_financing']['loan_tenor_years'], 8)
+        self.assertEqual(detail['debt_financing']['grace_period_months'], 12)
+        self.assertEqual(detail['tax_assumptions']['tax_holiday_years'], 5)
+        self.assertEqual(float(detail['tax_assumptions']['education_tax_pct']), 3.0)
+        self.assertEqual(float(detail['tax_assumptions']['initial_allowance_pct']), 20.0)
+        self.assertEqual(float(detail['capital_expenditure']['replacement_capex_pct_revenue']), 0.0)
+        self.assertEqual(float(detail['capital_expenditure']['construction_loan_interest_rate']), 8.0)
+        self.assertEqual(detail['capital_expenditure']['construction_drawdown_schedule'], [20.0, 20.0, 20.0, 20.0, 20.0])
+        self.assertEqual(float(detail['operating_expenses']['variable_cost_pct_revenue']), 25.0)
+        self.assertEqual(float(detail['working_capital']['initial_wc_pct_year1_opex']), 30.0)
+
+        calc_res = client.post(f'/api/models/{model_id}/calculate/', format='json')
+        self.assertEqual(calc_res.status_code, 200, calc_res.data)
+        self.assertEqual(calc_res.data['status'], 'success')
+
+        model = FinancialModel.objects.get(pk=model_id)
+        last_good_ts = model.last_calculated_at
+        self.assertIsNotNone(last_good_ts)
+
+        # BE-7 PATCH edge case: updating legacy year_1/2/3 without dynamic list clears stale schedule
+        patch_legacy = client.patch(
+            f'/api/scenarios/{scenario_id}/',
+            {'capital_expenditure': {'year_1_drawdown_pct': 50, 'year_2_drawdown_pct': 50, 'year_3_drawdown_pct': 0}},
+            format='json',
+        )
+        self.assertEqual(patch_legacy.status_code, 200, patch_legacy.data)
+        self.assertEqual(patch_legacy.data['capital_expenditure']['construction_drawdown_schedule'], [])
+
+        # BE-2 / BE-4 / BE-5: break drawdown total, save (keeps old results), recalculate -> 400 + log + keeps timestamp
+        client.patch(
+            f'/api/scenarios/{scenario_id}/',
+            {'capital_expenditure': {'year_1_drawdown_pct': 10, 'year_2_drawdown_pct': 10, 'year_3_drawdown_pct': 0}},
+            format='json',
+        )
+        self.assertTrue(Scenario.objects.get(pk=scenario_id).calculated_statements.exists())
+
+        fail_res = client.post(f'/api/models/{model_id}/calculate/', format='json')
+        self.assertEqual(fail_res.status_code, 400, fail_res.data)
+        self.assertEqual(fail_res.data['status'], 'error')
+        self.assertIn('100%', fail_res.data['message'])
+
+        model.refresh_from_db()
+        self.assertEqual(model.last_calculated_at, last_good_ts)
+        self.assertTrue(Scenario.objects.get(pk=scenario_id).calculated_statements.exists())
+        latest_log = Scenario.objects.get(pk=scenario_id).calculation_logs.order_by('-started_at').first()
+        self.assertIsNotNone(latest_log)
+        self.assertEqual(latest_log.status, 'failed')
 
 
 class CalculationEngineTestCase(TestCase):
@@ -712,3 +915,173 @@ class CalculationEngineTestCase(TestCase):
         self.assertGreater(revenue["2026"], 300)
         self.assertLess(revenue["2026"], 310)
         self.assertEqual(revenue["2027"], 1200)
+
+    def test_p1_fixes_null_presales_run_log_repayment_and_dynamic_drawdown(self):
+        # BE-5: validation failure must still create a failed CalculationLog entry.
+        with self.assertRaises(CalculationInputError):
+            CalculationEngine().calculate_scenario(self.scenario, user=self.user, save_results=True)
+        failed_log = self.scenario.calculation_logs.order_by("-started_at").first()
+        self.assertIsNotNone(failed_log)
+        self.assertEqual(failed_log.status, "failed")
+        self.assertIn("Complete the required model sections", failed_log.error_message)
+
+        # Populate a fertilizer Manufacturing project with 5-year drawdown, null pre-sales,
+        # pioneer tax holiday, education tax, and Straight Line / Amortising repayment.
+        ProjectInformation.objects.create(
+            scenario=self.scenario,
+            project_name="Fertilizer Plant",
+            industry_sector="Manufacturing",
+            industry_sub_type="Fertilizer",
+            project_type="Greenfield",
+            project_commencement_date=date(2025, 1, 1),
+            construction_start_date=date(2025, 1, 1),
+            construction_duration_months=60,
+            construction_end_date=date(2029, 12, 31),
+            operations_start_date=date(2030, 1, 1),
+            operations_duration_years=10,
+            total_capacity=1000,
+            capacity_unit="tonnes/year",
+        )
+        MacroAssumptions.objects.create(
+            scenario=self.scenario,
+            exchange_rate_local_per_usd=1500,
+            base_year=2025,
+            periodicity="Annually",
+            number_of_years=12,
+            local_inflation_rate=10,
+            foreign_inflation_rate=2.5,
+            longterm_target_inflation=9,
+            revenue_opex_escalation_usd=2.5,
+            discount_rate_wacc=10,
+            risk_free_rate=4,
+            benchmark_rate_value=5,
+            terminal_growth_rate=2,
+            contingency_buffer=5,
+        )
+        RevenueProduct.objects.create(
+            scenario=self.scenario,
+            product_name="Urea",
+            unit_of_measure="tonnes",
+            year_1_sales_volume=100000,
+            unit_price_year_1=500,
+            volume_growth_rate=0,
+            price_escalation_rate=2,
+        )
+        OperatingExpenses.objects.create(
+            scenario=self.scenario,
+            variable_cost_pct_revenue=25,
+            total_headcount=50,
+            average_annual_salary=20000,
+            salary_escalation_rate=2,
+            benefits_payroll_tax_pct=10,
+            power_electricity_cost_annual=500000,
+            water_gas_utilities_annual=200000,
+            utilities_escalation_rate=2,
+            regular_maintenance_pct_revenue=2,
+            insurance_annual=100000,
+            marketing_sales_pct_revenue=1,
+            administrative_expenses_annual=200000,
+            rent_facilities_annual=0,
+            technology_software_annual=50000,
+            professional_fees_annual=50000,
+            payables_days_dpo=30,
+        )
+        CapitalExpenditure.objects.create(
+            scenario=self.scenario,
+            land_cost=10000000,
+            construction_building_cost=20000000,
+            equipment_machinery_cost=60000000,
+            ffe_cost=10000000,
+            contingency_pct=0,
+            professional_fees_pct=0,
+            permits_approvals_pct=0,
+            vat_on_construction_pct=0,
+            construction_drawdown_schedule=[20, 20, 20, 20, 20],
+            replacement_capex_pct_revenue=0,
+        )
+        debt = DebtFinancing.objects.create(
+            scenario=self.scenario,
+            equity_percentage=40,
+            debt_percentage=60,
+            offplan_presales_percentage=None,  # BE-1
+            base_rate_value=5,
+            interest_margin_spread=3,
+            loan_tenor_years=8,
+            grace_period_months=12,
+            repayment_type="Amortising (Equal Installments)",  # BE-6
+            upfront_fees_pct=1,
+            commitment_fee_pct=0.5,
+        )
+        TaxAssumptions.objects.create(
+            scenario=self.scenario,
+            corporate_income_tax_rate=30,
+            tax_holiday_years=5,
+            education_tax_pct=3,
+            vat_sales_tax_rate=7.5,
+            wht_dividends=10,
+            wht_interest=10,
+            initial_allowance_pct=25,
+            annual_allowance_pct=20,
+        )
+        WorkingCapital.objects.create(
+            scenario=self.scenario,
+            initial_wc_pct_year1_opex=10,
+            receivables_days_dso=30,
+            inventory_days_dio=30,
+            payables_days_dpo=30,
+            wc_pct_revenue=0,
+            minimum_cash_balance=100000,
+        )
+        DepreciationSchedule.objects.create(
+            scenario=self.scenario,
+            asset_category="equipment",
+            asset_value=60000000,
+            useful_life_years=15,
+            residual_value_pct=5,
+        )
+        ExitValuation.objects.create(
+            scenario=self.scenario,
+            exit_year=10,
+            exit_multiple_ev_ebitda=6,
+            terminal_growth_rate_pct=2,
+            discount_rate_npv_pct=10,
+            target_irr_pct=15,
+            target_equity_irr_pct=15,
+            target_project_irr_pct=15,
+            payback_period_target_years=5,
+            minimum_moic=1.5,
+            transaction_costs_pct=3,
+            valuation_method="Multiple-based",
+        )
+
+        res = CalculationEngine().calculate_scenario(self.scenario, user=self.user, save_results=True)
+        self.assertEqual(res["status"], "success")
+
+        # BE-7: check debt draws happen in all 5 construction years (2025..2029)
+        debt_draws = CalculatedStatement.objects.get(
+            scenario=self.scenario, statement_type="debt", line_item="Drawdowns"
+        ).values_by_period
+        for yr in ("2025", "2026", "2027", "2028", "2029"):
+            self.assertGreater(debt_draws[yr], 0)
+
+        # FE-7 / non-zero depreciation check
+        dep = CalculatedStatement.objects.get(
+            scenario=self.scenario, statement_type="is", line_item="Depreciation"
+        ).values_by_period
+        self.assertGreater(dep["2030"], 0)
+        # Tax holiday respected (first 5 operating years 2030-2034 = 0 corporate tax)
+        corp_tax = CalculatedStatement.objects.get(
+            scenario=self.scenario, statement_type="is", line_item="Corporate Tax"
+        ).values_by_period
+        self.assertEqual(corp_tax["2030"], 0)
+        # Variable operating cost (25% raw material) applied
+        total_opex = CalculatedStatement.objects.get(
+            scenario=self.scenario, statement_type="is", line_item="Total Operating Expenses"
+        ).values_by_period
+        self.assertGreater(total_opex["2030"], 10000000)
+
+        # BE-6: Straight Line repayment also calculates cleanly
+        debt.repayment_type = "Straight Line"
+        debt.save(update_fields=["repayment_type"])
+        res_sl = CalculationEngine().calculate_scenario(self.scenario, user=self.user, save_results=False)
+        self.assertEqual(res_sl["status"], "success")

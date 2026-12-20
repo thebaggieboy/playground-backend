@@ -196,7 +196,6 @@ class RevenueProduct(models.Model):
     revenue_rampup_months = models.IntegerField(null=True, blank=True)
     seasonal_adjustment_factor = models.DecimalField(max_digits=5, decimal_places=2, default=1.0)
     sales_absorption_period_months = models.IntegerField(null=True, blank=True)  # Real estate
-    presales_offplan_percentage = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)  # Real estate
     market_share_target = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)  # %
     
     class Meta:
@@ -272,9 +271,10 @@ class CapitalExpenditure(models.Model):
     construction_loan_interest_rate = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)  # %
     
     # CAPEX Phasing
-    year_1_drawdown_pct = models.DecimalField(max_digits=5, decimal_places=2)  # %
-    year_2_drawdown_pct = models.DecimalField(max_digits=5, decimal_places=2)  # %
-    year_3_drawdown_pct = models.DecimalField(max_digits=5, decimal_places=2)  # %
+    year_1_drawdown_pct = models.DecimalField(max_digits=5, decimal_places=2, default=0)  # %
+    year_2_drawdown_pct = models.DecimalField(max_digits=5, decimal_places=2, default=0)  # %
+    year_3_drawdown_pct = models.DecimalField(max_digits=5, decimal_places=2, default=0)  # %
+    construction_drawdown_schedule = models.JSONField(default=list, blank=True)  # Dynamic list sized to construction period
     
     # Ongoing CAPEX
     replacement_capex_pct_revenue = models.DecimalField(max_digits=5, decimal_places=2)  # %
@@ -290,7 +290,7 @@ class DebtFinancing(models.Model):
     # Funding Mix
     equity_percentage = models.DecimalField(max_digits=5, decimal_places=2)  # %
     debt_percentage = models.DecimalField(max_digits=5, decimal_places=2)  # %
-    offplan_presales_percentage = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)  # %
+    offplan_presales_percentage = models.DecimalField(max_digits=5, decimal_places=2, default=0, null=True, blank=True)  # %
     
     # Debt Terms
     interest_rate_type = models.CharField(max_length=20, default='Floating')  # Fixed, Floating, Mixed

@@ -15,10 +15,10 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # See https://docs.djangoproject.com/en/4.2/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-kxwnewxb8gjz+@*vy^vgr87)8_gak4myp1+%5xmciw52jxxss%'
+SECRET_KEY ='ltqz@hjn5*#)-53y#v1r_ij37+byzv!3ys08ktyt^ycykod(v+'
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = (os.getenv('DJANGO_DEBUG') or os.getenv('DEBUG') or 'False').lower() in {'1', 'true', 'yes'}
 
 ALLOWED_HOSTS = ['playground-backend-1t0f.onrender.com', "localhost", "127.0.0.1"]
 

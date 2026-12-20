@@ -272,6 +272,39 @@ class CapitalExpenditureSerializer(serializers.ModelSerializer):
         idc = Decimal(str(interest))
         return float(total_capex + idc)
 
+    def validate_construction_drawdown_schedule(self, value):
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise serializers.ValidationError("Construction drawdown schedule must be a list of percentages.")
+        normalized = []
+        for idx, item in enumerate(value, start=1):
+            try:
+                pct = Decimal(str(item))
+            except Exception:
+                raise serializers.ValidationError(f"Drawdown year {idx} must be a number.")
+            if pct < 0:
+                raise serializers.ValidationError(f"Drawdown year {idx} cannot be negative.")
+            normalized.append(float(pct))
+        return normalized
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        schedule = attrs.get("construction_drawdown_schedule")
+        if schedule:
+            for i, field_name in enumerate(("year_1_drawdown_pct", "year_2_drawdown_pct", "year_3_drawdown_pct")):
+                if field_name not in attrs:
+                    attrs[field_name] = Decimal(str(schedule[i])) if i < len(schedule) else Decimal("0")
+        elif (
+            "construction_drawdown_schedule" not in attrs
+            and any(k in attrs for k in ("year_1_drawdown_pct", "year_2_drawdown_pct", "year_3_drawdown_pct"))
+            and self.instance is not None
+            and self.instance.construction_drawdown_schedule
+        ):
+            # Avoid letting a stale dynamic list override newly patched legacy year_1/2/3 fields.
+            attrs["construction_drawdown_schedule"] = []
+        return attrs
+
 
 class DebtFinancingSerializer(serializers.ModelSerializer):
     all_in_interest_rate = serializers.SerializerMethodField()
@@ -555,6 +588,13 @@ class ScenarioCreateUpdateSerializer(serializers.ModelSerializer):
                 try:
                     nested_instance = getattr(instance, field_name)
                     # Update existing
+                    if (
+                        field_name == 'capital_expenditure'
+                        and 'construction_drawdown_schedule' not in nested_data
+                        and any(k in nested_data for k in ('year_1_drawdown_pct', 'year_2_drawdown_pct', 'year_3_drawdown_pct'))
+                        and nested_instance.construction_drawdown_schedule
+                    ):
+                        nested_instance.construction_drawdown_schedule = []
                     for attr, value in nested_data.items():
                         setattr(nested_instance, attr, value)
                     nested_instance.save()
@@ -585,12 +625,8 @@ class ScenarioCreateUpdateSerializer(serializers.ModelSerializer):
             setattr(instance, attr, value)
         instance.save()
         
-        if inputs_changed:
-            instance.calculated_statements.all().delete()
-            FinancialModel.objects.filter(pk=instance.model_id).update(
-                last_calculated_at=None,
-                calculation_error=None,
-            )
+        # Input changes do not erase the last good results. Successful recalculation
+        # replaces results in _save_results; failed recalculation keeps this snapshot.
 
         return instance
 

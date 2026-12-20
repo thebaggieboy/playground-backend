@@ -59,9 +59,8 @@ class CalculationEngine:
         """
         self.scenario = scenario
         self._prepare_scenario(overrides)
-        self._validate_scenario_inputs()
-        
-        # Create calculation log
+
+        # Create calculation log before input validation so every failed run is recorded.
         log = None
         if save_results:
             log = CalculationLog.objects.create(
@@ -69,10 +68,12 @@ class CalculationEngine:
                 triggered_by=user,
                 status='running'
             )
-        
+
         start_time = timezone.now()
-        
+
         try:
+            self._validate_scenario_inputs()
+
             # Step 1: Generate time periods
             self.periods = self._generate_periods()
             
@@ -224,18 +225,14 @@ class CalculationEngine:
         if project.hours_in_day < 1 or project.hours_in_day > 24:
             raise CalculationInputError("Hours in day must be between 1 and 24.")
 
-        drawdowns = [
-            capex.year_1_drawdown_pct,
-            capex.year_2_drawdown_pct,
-            capex.year_3_drawdown_pct,
-        ]
-        if any(value < 0 for value in drawdowns) or sum(drawdowns) != Decimal("100"):
+        drawdowns = self._get_drawdown_schedule(capex)
+        if not drawdowns or any(value < 0 for value in drawdowns) or sum(drawdowns) != Decimal("100"):
             raise CalculationInputError("Construction drawdown percentages must be non-negative and total 100%.")
 
         funding_mix = debt.debt_percentage + debt.equity_percentage
         if debt.debt_percentage < 0 or debt.equity_percentage < 0 or funding_mix != Decimal("100"):
             raise CalculationInputError("Debt and equity percentages must be non-negative and total 100%.")
-        if debt.offplan_presales_percentage != 0:
+        if (debt.offplan_presales_percentage or Decimal("0")) != Decimal("0"):
             raise CalculationInputError(
                 "Non-zero off-plan pre-sales cannot be used until the Real Estate pre-sales cash-flow model is implemented."
             )
@@ -655,6 +652,16 @@ class CalculationEngine:
 
         return depreciation_schedule
     
+    def _get_drawdown_schedule(self, capex) -> List[Decimal]:
+        schedule = getattr(capex, "construction_drawdown_schedule", None)
+        if isinstance(schedule, list) and len(schedule) > 0:
+            return [Decimal(str(v)) for v in schedule]
+        return [
+            Decimal(str(capex.year_1_drawdown_pct or 0)),
+            Decimal(str(capex.year_2_drawdown_pct or 0)),
+            Decimal(str(capex.year_3_drawdown_pct or 0)),
+        ]
+
     def _calculate_capex(self, revenue_schedule) -> Dict[str, Decimal]:
         """
         Phase initial investment, expansion and revenue-linked sustaining CAPEX.
@@ -678,11 +685,7 @@ class CalculationEngine:
             + capex.vat_on_construction_pct
         )
         initial_capex = hard_costs * (Decimal("1") + soft_cost_pct / Decimal("100"))
-        phases = (
-            capex.year_1_drawdown_pct,
-            capex.year_2_drawdown_pct,
-            capex.year_3_drawdown_pct,
-        )
+        phases = self._get_drawdown_schedule(capex)
         construction_start_year = project.construction_start_date.year
         revenue_total = {
             period: sum((product.get(period, Decimal("0")) for product in revenue_schedule.values()), Decimal("0"))
@@ -762,10 +765,16 @@ class CalculationEngine:
         maturity_year = operations_year + debt.loan_tenor_years - 1
         repayment_mode = debt.repayment_type.strip().lower()
         is_bullet = repayment_mode.startswith("bullet")
-        if not is_bullet and not repayment_mode.startswith("amortizing"):
+        is_amortizing = repayment_mode.startswith("amortizing") or repayment_mode.startswith("amortising")
+        is_straight_line = (
+            repayment_mode in {"straight line", "straight_line", "straight-line"}
+            or repayment_mode.startswith("straight line")
+        )
+        if not (is_bullet or is_amortizing or is_straight_line):
             raise CalculationInputError(
                 f"Repayment type '{debt.repayment_type}' needs a custom schedule and is not supported by this MVP."
             )
+        drawdown_phases = self._get_drawdown_schedule(capex)
         closing_balance = Decimal("0")
 
         for period in self.periods:
@@ -774,7 +783,7 @@ class CalculationEngine:
             debt_schedule["Opening Balance"][period] = opening_balance
             construction_offset = year - project.construction_start_date.year
             facility_before_draw = remaining_facility
-            if 0 <= construction_offset <= 2:
+            if 0 <= construction_offset < len(drawdown_phases):
                 eligible_drawdown = max(Decimal("0"), capex_schedule.get(period, Decimal("0"))) * (
                     debt.debt_percentage / Decimal("100")
                 )
@@ -829,6 +838,12 @@ class CalculationEngine:
             if balance_before_repayment > 0 and year >= repayment_start_year:
                 if year >= maturity_year or is_bullet:
                     principal = balance_before_repayment
+                elif is_straight_line:
+                    remaining_payments = maturity_year - year + 1
+                    principal = min(
+                        balance_before_repayment,
+                        balance_before_repayment / Decimal(remaining_payments),
+                    )
                 else:
                     remaining_payments = maturity_year - year + 1
                     payment = self._calculate_pmt(
@@ -953,170 +968,167 @@ class CalculationEngine:
         """
         cfs_data: Dict[str, Dict[str, Decimal]] = {}
         
-        try:
-            # Operating Cash Flow
-            # Start with Net Income
-            cfs_data['Net Income'] = income_statement['Net Income']
-            
-            # Add back Depreciation (non-cash)
-            cfs_data['Depreciation'] = income_statement['Depreciation']
-            
-            # Changes in Working Capital
-            changes_in_wc = {p: Decimal('0') for p in self.periods}
-            wc_assets = {p: Decimal('0') for p in self.periods}
-            wc_liabilities = {p: Decimal('0') for p in self.periods}
-            
-            if getattr(self, 'working_capital', None):
-                rec_days = Decimal(str(self.working_capital.receivables_days_dso))
-                pay_days = Decimal(str(self.working_capital.payables_days_dpo))
-                inv_days = Decimal(str(self.working_capital.inventory_days_dio))
-                day_count = Decimal(str(self.project_info.days_in_year or 365))
-                day_count = Decimal(str(self.project_info.days_in_year or 365))
+        # Operating Cash Flow
+        # Start with Net Income
+        cfs_data['Net Income'] = income_statement['Net Income']
+        
+        # Add back Depreciation (non-cash)
+        cfs_data['Depreciation'] = income_statement['Depreciation']
+        
+        # Changes in Working Capital
+        changes_in_wc = {p: Decimal('0') for p in self.periods}
+        wc_assets = {p: Decimal('0') for p in self.periods}
+        wc_liabilities = {p: Decimal('0') for p in self.periods}
+        
+        if getattr(self, 'working_capital', None):
+            rec_days = Decimal(str(self.working_capital.receivables_days_dso))
+            pay_days = Decimal(str(self.working_capital.payables_days_dpo))
+            inv_days = Decimal(str(self.working_capital.inventory_days_dio))
+            day_count = Decimal(str(self.project_info.days_in_year or 365))
+            day_count = Decimal(str(self.project_info.days_in_year or 365))
 
-                prev_nwc = Decimal('0')
-                for period in self.periods:
-                    revenue = income_statement['Total Revenue'].get(period, Decimal('0'))
-                    opex = income_statement['Total Operating Expenses'].get(period, Decimal('0'))
-                    
-                    ar = revenue * rec_days / day_count
-                    inv = opex * inv_days / day_count
-                    ap = opex * pay_days / day_count
-                    
-                    wc_assets[period] = (ar + inv).quantize(Decimal('0.01'))
-                    wc_liabilities[period] = ap.quantize(Decimal('0.01'))
-                    
-                    current_nwc = ar + inv - ap
-                    changes_in_wc[period] = (current_nwc - prev_nwc).quantize(Decimal('0.01'))
-                    prev_nwc = current_nwc
-            
-            self._wc_assets = wc_assets
-            self._wc_liabilities = wc_liabilities
-            cfs_data['Changes in Working Capital'] = changes_in_wc
-            
-            # Cash Flow from Operations
-            cfo = {}
+            prev_nwc = Decimal('0')
             for period in self.periods:
-                cfo[period] = (
-                    income_statement['Net Income'][period] +
-                    income_statement['Depreciation'][period] -
-                    changes_in_wc[period]
-                )
-            
-            cfs_data['Cash Flow from Operations'] = cfo
-            
-            # Investing Cash Flow
-            # CAPEX (negative)
-            capex_cf = {p: -capex_schedule.get(p, Decimal('0')) for p in self.periods}
-            cfs_data['Capital Expenditure'] = capex_cf
-            
-            cfs_data['Cash Flow from Investing'] = capex_cf
-            
-            # Financing Cash Flow
-            # Debt Drawdowns (positive)
-            cfs_data['Debt Drawdowns'] = debt_schedule['Drawdowns']
-            
-            # Debt Repayment (negative)
-            debt_repayment = {p: -debt_schedule['Principal Repayment'][p] for p in self.periods}
-            cfs_data['Debt Repayment'] = debt_repayment
-            
-            # Interest (negative)
-            interest_cf = {p: -debt_schedule['Interest Expense'][p] for p in self.periods}
-            cfs_data['Interest Paid'] = interest_cf
-            
-            # Cash Flow from Financing & Net Cash Flow
-            cff = {}
-            equity_drawdowns = {}
-            dividends_paid = {}
-            net_cf = {}
-            cash_balance = Decimal('0')
-            cash_end = {}
-            minimum_cash = self.working_capital.minimum_cash_balance if getattr(self, 'working_capital', None) else Decimal("0")
-            dsra_targets = {}
-            for i, period in enumerate(self.periods):
-                service_period = self.periods[i + 1] if i + 1 < len(self.periods) else period
-                service = (
-                    debt_schedule['Principal Repayment'][service_period]
-                    + debt_schedule['Interest Expense'][service_period]
-                )
-                if (
-                    i + 1 == len(self.periods)
-                    and debt_schedule['Closing Balance'][period] <= 0
-                ):
-                    service = Decimal('0')
-                dsra_targets[period] = (
-                    service * Decimal(str(self.debt.dsra_requirement_months)) / Decimal('12')
-                ).quantize(Decimal('0.01'))
-            dsra_deposits, dsra_releases, dsra_closing = {}, {}, {}
-            prior_dsra_balance = Decimal('0')
+                revenue = income_statement['Total Revenue'].get(period, Decimal('0'))
+                opex = income_statement['Total Operating Expenses'].get(period, Decimal('0'))
+                
+                ar = revenue * rec_days / day_count
+                inv = opex * inv_days / day_count
+                ap = opex * pay_days / day_count
+                
+                wc_assets[period] = (ar + inv).quantize(Decimal('0.01'))
+                wc_liabilities[period] = ap.quantize(Decimal('0.01'))
+                
+                current_nwc = ar + inv - ap
+                changes_in_wc[period] = (current_nwc - prev_nwc).quantize(Decimal('0.01'))
+                prev_nwc = current_nwc
+        
+        self._wc_assets = wc_assets
+        self._wc_liabilities = wc_liabilities
+        cfs_data['Changes in Working Capital'] = changes_in_wc
+        
+        # Cash Flow from Operations
+        cfo = {}
+        for period in self.periods:
+            cfo[period] = (
+                income_statement['Net Income'][period] +
+                income_statement['Depreciation'][period] -
+                changes_in_wc[period]
+            )
+        
+        cfs_data['Cash Flow from Operations'] = cfo
+        
+        # Investing Cash Flow
+        # CAPEX (negative)
+        capex_cf = {p: -capex_schedule.get(p, Decimal('0')) for p in self.periods}
+        cfs_data['Capital Expenditure'] = capex_cf
+        
+        cfs_data['Cash Flow from Investing'] = capex_cf
+        
+        # Financing Cash Flow
+        # Debt Drawdowns (positive)
+        cfs_data['Debt Drawdowns'] = debt_schedule['Drawdowns']
+        
+        # Debt Repayment (negative)
+        debt_repayment = {p: -debt_schedule['Principal Repayment'][p] for p in self.periods}
+        cfs_data['Debt Repayment'] = debt_repayment
+        
+        # Interest (negative)
+        interest_cf = {p: -debt_schedule['Interest Expense'][p] for p in self.periods}
+        cfs_data['Interest Paid'] = interest_cf
+        
+        # Cash Flow from Financing & Net Cash Flow
+        cff = {}
+        equity_drawdowns = {}
+        dividends_paid = {}
+        net_cf = {}
+        cash_balance = Decimal('0')
+        cash_end = {}
+        minimum_cash = self.working_capital.minimum_cash_balance if getattr(self, 'working_capital', None) else Decimal("0")
+        dsra_targets = {}
+        for i, period in enumerate(self.periods):
+            service_period = self.periods[i + 1] if i + 1 < len(self.periods) else period
+            service = (
+                debt_schedule['Principal Repayment'][service_period]
+                + debt_schedule['Interest Expense'][service_period]
+            )
+            if (
+                i + 1 == len(self.periods)
+                and debt_schedule['Closing Balance'][period] <= 0
+            ):
+                service = Decimal('0')
+            dsra_targets[period] = (
+                service * Decimal(str(self.debt.dsra_requirement_months)) / Decimal('12')
+            ).quantize(Decimal('0.01'))
+        dsra_deposits, dsra_releases, dsra_closing = {}, {}, {}
+        prior_dsra_balance = Decimal('0')
 
-            for period in self.periods:
-                reserve_target = dsra_targets[period]
-                dsra_increase = max(Decimal('0'), reserve_target - prior_dsra_balance)
-                dsra_release = max(Decimal('0'), prior_dsra_balance - reserve_target)
-                dsra_deposits[period] = dsra_increase
-                dsra_releases[period] = dsra_release
-                dsra_closing[period] = reserve_target
-                # Calculate cash needs BEFORE equity funding and dividends
-                cash_needs = (
-                    cfo.get(period, Decimal('0')) + 
-                    capex_cf.get(period, Decimal('0')) + 
-                    debt_schedule['Drawdowns'].get(period, Decimal('0')) + 
-                    debt_repayment.get(period, Decimal('0')) -
-                    dsra_increase + dsra_release
-                )
-                
-                # Check for dividends (only if net_income > 0)
-                net_income = income_statement['Net Income'].get(period, Decimal('0'))
-                dividend = Decimal('0')
-                if getattr(self, 'dividend_policy', None) and net_income > 0:
-                    payout = self.dividend_policy.dividend_payout_ratio_pct / Decimal('100')
-                    min_cash_req = self.dividend_policy.minimum_cash_before_dividend
-                    potential_dividend = net_income * payout
-                    
-                    # Available cash before equity = opening cash + net activities
-                    available_cash = cash_balance + cash_needs
-                    
-                    if available_cash > max(min_cash_req, minimum_cash):
-                        dividend = min(potential_dividend, available_cash - max(min_cash_req, minimum_cash))
-                
-                dividends_paid[period] = -dividend.quantize(Decimal('0.01'))
-                cash_needs += dividends_paid[period]  # Cash needs becomes more negative (or stays same)
-                
-                # If opening cash + cash_needs < 0, we need sponsor equity to plug the gap
-                cash_deficit = minimum_cash - (cash_balance + cash_needs)
-                
-                if cash_deficit > 0:
-                    equity_drawdown = cash_deficit
-                else:
-                    equity_drawdown = Decimal('0')
-                    
-                equity_drawdowns[period] = equity_drawdown
-                
-                cff[period] = (
-                    debt_schedule['Drawdowns'].get(period, Decimal('0')) +
-                    debt_repayment.get(period, Decimal('0')) +
-                    equity_drawdown + 
-                    dividends_paid[period] -
-                    dsra_increase + dsra_release
-                )
-                
-                net_cf[period] = cfo.get(period, Decimal('0')) + capex_cf.get(period, Decimal('0')) + cff[period]
-                cash_balance += net_cf[period]
-                cash_end[period] = cash_balance
-                prior_dsra_balance = reserve_target
-                
-            cfs_data['Dividends Paid'] = dividends_paid
-            cfs_data['Equity Drawdowns'] = equity_drawdowns
-            cfs_data['Cash Flow from Financing'] = cff
-            cfs_data['Net Cash Flow'] = net_cf
-            cfs_data['Cash Balance (End)'] = cash_end
-            cfs_data['DSRA Target'] = dsra_targets
-            cfs_data['DSRA Deposit'] = dsra_deposits
-            cfs_data['DSRA Release'] = dsra_releases
-            cfs_data['DSRA Closing Balance'] = dsra_closing
+        for period in self.periods:
+            reserve_target = dsra_targets[period]
+            dsra_increase = max(Decimal('0'), reserve_target - prior_dsra_balance)
+            dsra_release = max(Decimal('0'), prior_dsra_balance - reserve_target)
+            dsra_deposits[period] = dsra_increase
+            dsra_releases[period] = dsra_release
+            dsra_closing[period] = reserve_target
+            # Calculate cash needs BEFORE equity funding and dividends
+            cash_needs = (
+                cfo.get(period, Decimal('0')) + 
+                capex_cf.get(period, Decimal('0')) + 
+                debt_schedule['Drawdowns'].get(period, Decimal('0')) + 
+                debt_repayment.get(period, Decimal('0')) -
+                dsra_increase + dsra_release
+            )
             
-        except Exception as e:
-            logger.error(f"Error building cash flow statement: {str(e)}")
+            # Check for dividends (only if net_income > 0)
+            net_income = income_statement['Net Income'].get(period, Decimal('0'))
+            dividend = Decimal('0')
+            if getattr(self, 'dividend_policy', None) and net_income > 0:
+                payout = self.dividend_policy.dividend_payout_ratio_pct / Decimal('100')
+                min_cash_req = self.dividend_policy.minimum_cash_before_dividend
+                potential_dividend = net_income * payout
+                
+                # Available cash before equity = opening cash + net activities
+                available_cash = cash_balance + cash_needs
+                
+                if available_cash > max(min_cash_req, minimum_cash):
+                    dividend = min(potential_dividend, available_cash - max(min_cash_req, minimum_cash))
+            
+            dividends_paid[period] = -dividend.quantize(Decimal('0.01'))
+            cash_needs += dividends_paid[period]  # Cash needs becomes more negative (or stays same)
+            
+            # If opening cash + cash_needs < 0, we need sponsor equity to plug the gap
+            cash_deficit = minimum_cash - (cash_balance + cash_needs)
+            
+            if cash_deficit > 0:
+                equity_drawdown = cash_deficit
+            else:
+                equity_drawdown = Decimal('0')
+                
+            equity_drawdowns[period] = equity_drawdown
+            
+            cff[period] = (
+                debt_schedule['Drawdowns'].get(period, Decimal('0')) +
+                debt_repayment.get(period, Decimal('0')) +
+                equity_drawdown + 
+                dividends_paid[period] -
+                dsra_increase + dsra_release
+            )
+            
+            net_cf[period] = cfo.get(period, Decimal('0')) + capex_cf.get(period, Decimal('0')) + cff[period]
+            cash_balance += net_cf[period]
+            cash_end[period] = cash_balance
+            prior_dsra_balance = reserve_target
+            
+        cfs_data['Dividends Paid'] = dividends_paid
+        cfs_data['Equity Drawdowns'] = equity_drawdowns
+        cfs_data['Cash Flow from Financing'] = cff
+        cfs_data['Net Cash Flow'] = net_cf
+        cfs_data['Cash Balance (End)'] = cash_end
+        cfs_data['DSRA Target'] = dsra_targets
+        cfs_data['DSRA Deposit'] = dsra_deposits
+        cfs_data['DSRA Release'] = dsra_releases
+        cfs_data['DSRA Closing Balance'] = dsra_closing
+        
         
         return cfs_data
     
@@ -1129,97 +1141,94 @@ class CalculationEngine:
         """
         bs_data = {}
         
-        try:
-            # ASSETS
-            # Cash
-            bs_data['Cash'] = cash_flow_statement['Cash Balance (End)']
-            bs_data['Debt Service Reserve Account'] = cash_flow_statement['DSRA Closing Balance']
+        # ASSETS
+        # Cash
+        bs_data['Cash'] = cash_flow_statement['Cash Balance (End)']
+        bs_data['Debt Service Reserve Account'] = cash_flow_statement['DSRA Closing Balance']
+        
+        # Fixed Assets (Net)
+        net_fixed_assets = {}
+        accumulated_capex = Decimal('0')
+        accumulated_depreciation = Decimal('0')
+        
+        for period in self.periods:
+            accumulated_capex += capex_schedule.get(period, Decimal('0'))
+            accumulated_depreciation += income_statement['Depreciation'][period]
+            net_fixed_assets[period] = accumulated_capex - accumulated_depreciation
+        
+        bs_data['Net Fixed Assets'] = net_fixed_assets
+        
+        # Working Capital Assets
+        bs_data['Working Capital Assets'] = getattr(self, '_wc_assets', {p: Decimal('0') for p in self.periods})
+        
+        # Total Assets
+        total_assets = {}
+        for period in self.periods:
+            total_assets[period] = (
+                bs_data['Cash'][period] +
+                bs_data['Debt Service Reserve Account'][period] +
+                bs_data['Working Capital Assets'][period] +
+                net_fixed_assets[period]
+            )
+        
+        bs_data['Total Assets'] = total_assets
+        
+        # LIABILITIES
+        # Debt
+        bs_data['Debt'] = debt_schedule['Closing Balance']
+        
+        # Working Capital Liabilities
+        bs_data['Working Capital Liabilities'] = getattr(self, '_wc_liabilities', {p: Decimal('0') for p in self.periods})
+        
+        # Total Liabilities
+        total_liabilities = {}
+        for period in self.periods:
+            total_liabilities[period] = (
+                debt_schedule['Closing Balance'][period] +
+                bs_data['Working Capital Liabilities'][period]
+            )
+        bs_data['Total Liabilities'] = total_liabilities
+        
+        # EQUITY
+        # Retained Earnings (cumulative net income - dividends)
+        retained_earnings = {}
+        cumulative_ni = Decimal('0')
+        
+        for period in self.periods:
+            cumulative_ni += income_statement['Net Income'][period]
+            cumulative_ni += cash_flow_statement.get('Dividends Paid', {}).get(period, Decimal('0'))
+            retained_earnings[period] = cumulative_ni
+        
+        bs_data['Retained Earnings'] = retained_earnings
+        
+        # Paid-In Capital (Cumulative Equity Drawdowns)
+        cumulative_equity = Decimal('0')
+        paid_in_capital = {}
+        
+        for period in self.periods:
+            cumulative_equity += cash_flow_statement.get('Equity Drawdowns', {}).get(period, Decimal('0'))
+            paid_in_capital[period] = cumulative_equity
             
-            # Fixed Assets (Net)
-            net_fixed_assets = {}
-            accumulated_capex = Decimal('0')
-            accumulated_depreciation = Decimal('0')
+        bs_data['Paid-In Capital'] = paid_in_capital
+        
+        # Total Equity
+        total_equity = {}
+        for period in self.periods:
+            total_equity[period] = paid_in_capital[period] + retained_earnings[period]
             
-            for period in self.periods:
-                accumulated_capex += capex_schedule.get(period, Decimal('0'))
-                accumulated_depreciation += income_statement['Depreciation'][period]
-                net_fixed_assets[period] = accumulated_capex - accumulated_depreciation
-            
-            bs_data['Net Fixed Assets'] = net_fixed_assets
-            
-            # Working Capital Assets
-            bs_data['Working Capital Assets'] = getattr(self, '_wc_assets', {p: Decimal('0') for p in self.periods})
-            
-            # Total Assets
-            total_assets = {}
-            for period in self.periods:
-                total_assets[period] = (
-                    bs_data['Cash'][period] +
-                    bs_data['Debt Service Reserve Account'][period] +
-                    bs_data['Working Capital Assets'][period] +
-                    net_fixed_assets[period]
-                )
-            
-            bs_data['Total Assets'] = total_assets
-            
-            # LIABILITIES
-            # Debt
-            bs_data['Debt'] = debt_schedule['Closing Balance']
-            
-            # Working Capital Liabilities
-            bs_data['Working Capital Liabilities'] = getattr(self, '_wc_liabilities', {p: Decimal('0') for p in self.periods})
-            
-            # Total Liabilities
-            total_liabilities = {}
-            for period in self.periods:
-                total_liabilities[period] = (
-                    debt_schedule['Closing Balance'][period] +
-                    bs_data['Working Capital Liabilities'][period]
-                )
-            bs_data['Total Liabilities'] = total_liabilities
-            
-            # EQUITY
-            # Retained Earnings (cumulative net income - dividends)
-            retained_earnings = {}
-            cumulative_ni = Decimal('0')
-            
-            for period in self.periods:
-                cumulative_ni += income_statement['Net Income'][period]
-                cumulative_ni += cash_flow_statement.get('Dividends Paid', {}).get(period, Decimal('0'))
-                retained_earnings[period] = cumulative_ni
-            
-            bs_data['Retained Earnings'] = retained_earnings
-            
-            # Paid-In Capital (Cumulative Equity Drawdowns)
-            cumulative_equity = Decimal('0')
-            paid_in_capital = {}
-            
-            for period in self.periods:
-                cumulative_equity += cash_flow_statement.get('Equity Drawdowns', {}).get(period, Decimal('0'))
-                paid_in_capital[period] = cumulative_equity
-                
-            bs_data['Paid-In Capital'] = paid_in_capital
-            
-            # Total Equity
-            total_equity = {}
-            for period in self.periods:
-                total_equity[period] = paid_in_capital[period] + retained_earnings[period]
-                
-            bs_data['Total Equity'] = total_equity
-            
-            # Balance Check: Assets = Liabilities + Equity
-            balance_check = {}
-            for period in self.periods:
-                check = total_assets[period] - (
-                    bs_data['Total Liabilities'][period] +
-                    bs_data['Total Equity'][period]
-                )
-                balance_check[period] = check
-            
-            bs_data['Balance Check (should be 0)'] = balance_check
-            
-        except Exception as e:
-            logger.error(f"Error building balance sheet: {str(e)}")
+        bs_data['Total Equity'] = total_equity
+        
+        # Balance Check: Assets = Liabilities + Equity
+        balance_check = {}
+        for period in self.periods:
+            check = total_assets[period] - (
+                bs_data['Total Liabilities'][period] +
+                bs_data['Total Equity'][period]
+            )
+            balance_check[period] = check
+        
+        bs_data['Balance Check (should be 0)'] = balance_check
+        
         
         return bs_data
     
