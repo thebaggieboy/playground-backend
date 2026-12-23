@@ -228,6 +228,16 @@ class CalculationEngine:
         drawdowns = self._get_drawdown_schedule(capex)
         if not drawdowns or any(value < 0 for value in drawdowns) or sum(drawdowns) != Decimal("100"):
             raise CalculationInputError("Construction drawdown percentages must be non-negative and total 100%.")
+        construction_years = self._get_construction_period_years(project)
+        last_nonzero_year = max(
+            (idx + 1 for idx, value in enumerate(drawdowns) if value > 0),
+            default=0,
+        )
+        if last_nonzero_year > construction_years:
+            raise CalculationInputError(
+                f"Construction drawdown schedule extends to year {last_nonzero_year}, which exceeds "
+                f"the {construction_years}-year construction period ({project.construction_duration_months} months)."
+            )
 
         funding_mix = debt.debt_percentage + debt.equity_percentage
         if debt.debt_percentage < 0 or debt.equity_percentage < 0 or funding_mix != Decimal("100"):
@@ -652,6 +662,15 @@ class CalculationEngine:
 
         return depreciation_schedule
     
+    def _get_construction_period_years(self, project) -> int:
+        by_months = (project.construction_duration_months + 11) // 12 if project.construction_duration_months > 0 else 1
+        by_dates = 1
+        if project.construction_start_date and getattr(project, "construction_end_date", None):
+            end_date = project.construction_end_date
+            if end_date >= project.construction_start_date:
+                by_dates = end_date.year - project.construction_start_date.year + 1
+        return max(by_months, by_dates, 1)
+
     def _get_drawdown_schedule(self, capex) -> List[Decimal]:
         schedule = getattr(capex, "construction_drawdown_schedule", None)
         if isinstance(schedule, list) and len(schedule) > 0:
@@ -673,6 +692,7 @@ class CalculationEngine:
             capex.construction_building_cost,
             capex.equipment_machinery_cost,
             capex.ffe_cost,
+            getattr(capex, "vehicles_it_equipment", None) or Decimal("0"),
             capex.carpark_cost or Decimal("0"),
             capex.amenities_cost or Decimal("0"),
             capex.apartment_construction_cost or Decimal("0"),
@@ -684,7 +704,11 @@ class CalculationEngine:
             + capex.permits_approvals_pct
             + capex.vat_on_construction_pct
         )
-        initial_capex = hard_costs * (Decimal("1") + soft_cost_pct / Decimal("100"))
+        fixed_soft_costs = (
+            (getattr(capex, "project_contingency", None) or Decimal("0"))
+            + (getattr(capex, "pre_operating_expenses", None) or Decimal("0"))
+        )
+        initial_capex = hard_costs * (Decimal("1") + soft_cost_pct / Decimal("100")) + fixed_soft_costs
         phases = self._get_drawdown_schedule(capex)
         construction_start_year = project.construction_start_date.year
         revenue_total = {
@@ -740,11 +764,16 @@ class CalculationEngine:
             capex.construction_building_cost,
             capex.equipment_machinery_cost,
             capex.ffe_cost,
+            getattr(capex, "vehicles_it_equipment", None) or Decimal("0"),
             capex.carpark_cost or Decimal("0"),
             capex.amenities_cost or Decimal("0"),
             capex.apartment_construction_cost or Decimal("0"),
             capex.hotel_commercial_cost or Decimal("0"),
         ), Decimal("0"))
+        fixed_soft_costs = (
+            (getattr(capex, "project_contingency", None) or Decimal("0"))
+            + (getattr(capex, "pre_operating_expenses", None) or Decimal("0"))
+        )
         initial_capex = hard_costs * (
             Decimal("1")
             + (
@@ -753,7 +782,7 @@ class CalculationEngine:
                 + capex.permits_approvals_pct
                 + capex.vat_on_construction_pct
             ) / Decimal("100")
-        )
+        ) + fixed_soft_costs
         debt_facility = initial_capex * debt.debt_percentage / Decimal("100")
         remaining_facility = debt_facility
         annual_rate = (
@@ -935,7 +964,8 @@ class CalculationEngine:
                 taxable_profit = remaining
 
             holiday_active = year < operations_year + tax.tax_holiday_years
-            tax_rate = Decimal("0") if holiday_active else tax.corporate_income_tax_rate / Decimal("100")
+            holiday_rate = Decimal(str(getattr(tax, "tax_holiday_rate", None) or 0)) / Decimal("100")
+            tax_rate = holiday_rate if holiday_active else tax.corporate_income_tax_rate / Decimal("100")
             income_tax[period] = (taxable_profit * tax_rate).quantize(Decimal("0.01"))
             education_tax[period] = (
                 Decimal("0")

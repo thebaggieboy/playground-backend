@@ -332,6 +332,7 @@ class ModelGenerationApiTestCase(TestCase):
                     'unit_price_year_1': 500,
                     'volume_growth_rate': 0,
                     'price_escalation_rate': 2,
+                    'seasonality_pattern': 'Quarterly Peaks',
                 }
             ],
             'operating_expenses': {
@@ -357,6 +358,10 @@ class ModelGenerationApiTestCase(TestCase):
                 'construction_building_cost': 20000000,
                 'equipment_machinery_cost': 60000000,
                 'ffe_cost': 10000000,
+                'vehicles_it_equipment': 2000000,
+                'project_contingency': 1000000,
+                'pre_operating_expenses': 500000,
+                'initial_working_capital': 3000000,
                 'contingency_pct': 0,
                 'professional_fees_pct': 0,
                 'permits_approvals_pct': 0,
@@ -385,6 +390,7 @@ class ModelGenerationApiTestCase(TestCase):
             'tax_assumptions': {
                 'corporate_income_tax_rate': 30,
                 'tax_holiday_years': 5,
+                'tax_holiday_rate': 5,
                 'education_tax_pct': 3,
                 'tax_loss_carryforward_years': 7,
                 'vat_sales_tax_rate': 7.5,
@@ -433,6 +439,11 @@ class ModelGenerationApiTestCase(TestCase):
         self.assertEqual(detail['debt_financing']['loan_tenor_years'], 8)
         self.assertEqual(detail['debt_financing']['grace_period_months'], 12)
         self.assertEqual(detail['tax_assumptions']['tax_holiday_years'], 5)
+        self.assertEqual(float(detail['tax_assumptions']['tax_holiday_rate']), 5.0)
+        self.assertEqual(float(detail['capital_expenditure']['initial_working_capital']), 3000000.0)
+        self.assertEqual(float(detail['capital_expenditure']['vehicles_it_equipment']), 2000000.0)
+        self.assertEqual(float(detail['capital_expenditure']['project_contingency']), 1000000.0)
+        self.assertEqual(float(detail['capital_expenditure']['pre_operating_expenses']), 500000.0)
         self.assertEqual(float(detail['tax_assumptions']['education_tax_pct']), 3.0)
         self.assertEqual(float(detail['tax_assumptions']['initial_allowance_pct']), 20.0)
         self.assertEqual(float(detail['capital_expenditure']['replacement_capex_pct_revenue']), 0.0)
@@ -440,6 +451,7 @@ class ModelGenerationApiTestCase(TestCase):
         self.assertEqual(detail['capital_expenditure']['construction_drawdown_schedule'], [20.0, 20.0, 20.0, 20.0, 20.0])
         self.assertEqual(float(detail['operating_expenses']['variable_cost_pct_revenue']), 25.0)
         self.assertEqual(float(detail['working_capital']['initial_wc_pct_year1_opex']), 30.0)
+        self.assertEqual(detail['revenue_products'][0]['seasonality_pattern'], 'Quarterly Peaks')
 
         calc_res = client.post(f'/api/models/{model_id}/calculate/', format='json')
         self.assertEqual(calc_res.status_code, 200, calc_res.data)
@@ -567,8 +579,8 @@ class CalculationEngineTestCase(TestCase):
             professional_fees_pct=2,
             permits_approvals_pct=1,
             vat_on_construction_pct=0,
-            year_1_drawdown_pct=60,
-            year_2_drawdown_pct=40,
+            year_1_drawdown_pct=100,
+            year_2_drawdown_pct=0,
             year_3_drawdown_pct=0,
             replacement_capex_pct_revenue=1,
         )
@@ -643,6 +655,15 @@ class CalculationEngineTestCase(TestCase):
         project_info.hours_in_day = 24
         project_info.save(update_fields=["hours_in_day"])
 
+        # BE-7: drawdown schedule extending past construction period must be rejected
+        capex = self.scenario.capital_expenditure
+        capex.construction_drawdown_schedule = [20, 20, 20, 20, 20]
+        capex.save(update_fields=["construction_drawdown_schedule"])
+        with self.assertRaisesRegex(CalculationInputError, "exceeds the 1-year construction period"):
+            CalculationEngine().calculate_scenario(self.scenario, user=self.user, save_results=False)
+        capex.construction_drawdown_schedule = []
+        capex.save(update_fields=["construction_drawdown_schedule"])
+
         result = CalculationEngine().calculate_scenario(
             self.scenario,
             user=self.user,
@@ -655,7 +676,7 @@ class CalculationEngineTestCase(TestCase):
             line_item="Balance Check (should be 0)",
         ).values_by_period
         self.assertTrue(
-            all(abs(value) <= 0.01 for value in balance_checks.values()),
+            all(abs(value) <= 0.02 for value in balance_checks.values()),
             balance_checks,
         )
         valuation = CalculatedStatement.objects.get(

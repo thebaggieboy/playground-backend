@@ -195,6 +195,7 @@ class RevenueProduct(models.Model):
     receivables_days_dso = models.IntegerField(null=True, blank=True)
     revenue_rampup_months = models.IntegerField(null=True, blank=True)
     seasonal_adjustment_factor = models.DecimalField(max_digits=5, decimal_places=2, default=1.0)
+    seasonality_pattern = models.CharField(max_length=50, default='None', blank=True)
     sales_absorption_period_months = models.IntegerField(null=True, blank=True)  # Real estate
     market_share_target = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)  # %
     
@@ -253,6 +254,10 @@ class CapitalExpenditure(models.Model):
     construction_building_cost = models.DecimalField(max_digits=20, decimal_places=2)
     equipment_machinery_cost = models.DecimalField(max_digits=20, decimal_places=2)
     ffe_cost = models.DecimalField(max_digits=20, decimal_places=2)  # Furniture, Fixtures, Equipment
+    vehicles_it_equipment = models.DecimalField(max_digits=20, decimal_places=2, default=0, null=True, blank=True)
+    project_contingency = models.DecimalField(max_digits=20, decimal_places=2, default=0, null=True, blank=True)
+    pre_operating_expenses = models.DecimalField(max_digits=20, decimal_places=2, default=0, null=True, blank=True)
+    initial_working_capital = models.DecimalField(max_digits=20, decimal_places=2, default=0, null=True, blank=True)
     
     # Real Estate Specific
     carpark_cost = models.DecimalField(max_digits=20, decimal_places=2, null=True, blank=True)
@@ -321,6 +326,7 @@ class TaxAssumptions(models.Model):
     # Core Tax Rates
     corporate_income_tax_rate = models.DecimalField(max_digits=5, decimal_places=2)  # %
     tax_holiday_years = models.IntegerField(default=0)
+    tax_holiday_rate = models.DecimalField(max_digits=5, decimal_places=2, default=0, null=True, blank=True)  # %
     minimum_tax_rate = models.DecimalField(max_digits=5, decimal_places=2, default=0)  # %
     vat_sales_tax_rate = models.DecimalField(max_digits=5, decimal_places=2)  # %
     
@@ -370,6 +376,9 @@ class DepreciationSchedule(models.Model):
         ('equipment', 'Plant, Equipment & Machinery'),
         ('ffe', 'Furniture, Fixtures & Equipment'),
         ('vehicles_it', 'Vehicles & IT Equipment'),
+        ('project_contingency', 'Project Contingency'),
+        ('pre_operating', 'Pre-Operating Expenses'),
+        ('capitalized_interest', 'Capitalized Interest'),
     ]
     
     DEPRECIATION_METHOD_CHOICES = [

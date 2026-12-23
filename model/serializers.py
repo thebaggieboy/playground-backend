@@ -215,6 +215,8 @@ class CapitalExpenditureSerializer(serializers.ModelSerializer):
             obj.equipment_machinery_cost + 
             obj.ffe_cost
         )
+        if obj.vehicles_it_equipment:
+            hard_costs += obj.vehicles_it_equipment
         # Add real estate specific costs if present
         if obj.carpark_cost:
             hard_costs += obj.carpark_cost
@@ -235,8 +237,12 @@ class CapitalExpenditureSerializer(serializers.ModelSerializer):
         prof_fees = hard_costs * obj.professional_fees_pct / 100
         permits = hard_costs * obj.permits_approvals_pct / 100
         vat = hard_costs * obj.vat_on_construction_pct / 100
+        fixed_soft_costs = (
+            (obj.project_contingency or Decimal("0"))
+            + (obj.pre_operating_expenses or Decimal("0"))
+        )
         
-        total = hard_costs + contingency + prof_fees + permits + vat
+        total = hard_costs + contingency + prof_fees + permits + vat + fixed_soft_costs
         return float(total)
     
     def get_interest_during_construction(self, obj):

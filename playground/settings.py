@@ -18,7 +18,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 SECRET_KEY = os.getenv('DJANGO_SECRET_KEY') or os.getenv('SECRET_KEY')
 if not SECRET_KEY:
     if os.getenv('DJANGO_ALLOW_INSECURE_DEV_KEY') == '1':
-        SECRET_KEY = 'ltqz@hjn5*#)-53y#v1r_ij37+byzv!3ys08ktyt^ycykod(v+'
+        SECRET_KEY = 'insecure-local-dev-key-do-not-use-in-production'
     else:
         raise RuntimeError('DJANGO_SECRET_KEY (or SECRET_KEY) must be configured')
 
