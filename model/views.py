@@ -451,9 +451,19 @@ class FinancialModelViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['post'])
     def import_as_calculated_model(self, request):
         """
-        Creates a FinancialModel and populates CalculatedStatements from uploaded JSON data.
-        POST /api/models/import_as_calculated_model/
+        Disabled until structured Excel input-cell import is implemented.
+        Previously keyword-matched row labels and marked models with no inputs as verified.
         """
+        return Response(
+            {
+                'error': 'Direct Excel result import is temporarily disabled because it does not import model inputs. Create a model via the input form instead.',
+                'status': 'disabled',
+            },
+            status=status.HTTP_501_NOT_IMPLEMENTED,
+        )
+
+    def _legacy_import_disabled(self, request):
+        """Retained only as reference — unreachable."""
         data = request.data
         filename = data.get('filename', 'Imported Model')
         sheets = data.get('sheets', [])
@@ -657,11 +667,11 @@ class ScenarioViewSet(viewsets.ModelViewSet):
                 'error': str(e)
             }, status=status.HTTP_400_BAD_REQUEST)
     
-    @action(detail=True, methods=['get'])
+    @action(detail=True, methods=['post'])
     def calculate(self, request, pk=None):
         """
         Calculate this specific scenario
-        GET /api/scenarios/{id}/calculate/
+        POST /api/scenarios/{id}/calculate/
         """
         scenario = self.get_object()
         

@@ -84,7 +84,13 @@ class Scenario(models.Model):
     
     class Meta:
         ordering = ['scenario_type', 'name']
-        unique_together = ('model', 'scenario_type')
+        constraints = [
+            models.UniqueConstraint(
+                fields=['model', 'scenario_type'],
+                condition=models.Q(scenario_type__in=['base', 'upside', 'downside']),
+                name='unique_standard_scenario_type_per_model',
+            )
+        ]
     
     def __str__(self):
         return f"{self.model.name} - {self.name}"
@@ -327,6 +333,8 @@ class TaxAssumptions(models.Model):
     corporate_income_tax_rate = models.DecimalField(max_digits=5, decimal_places=2)  # %
     tax_holiday_years = models.IntegerField(default=0)
     tax_holiday_rate = models.DecimalField(max_digits=5, decimal_places=2, default=0, null=True, blank=True)  # %
+    tax_holiday_start_date = models.DateField(null=True, blank=True)
+    tax_holiday_end_date = models.DateField(null=True, blank=True)
     minimum_tax_rate = models.DecimalField(max_digits=5, decimal_places=2, default=0)  # %
     vat_sales_tax_rate = models.DecimalField(max_digits=5, decimal_places=2)  # %
     

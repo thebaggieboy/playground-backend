@@ -491,6 +491,83 @@ class ModelGenerationApiTestCase(TestCase):
         self.assertEqual(latest_log.status, 'failed')
 
 
+class P2FixesTestCase(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(email='p2@test.com', password='password')
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+        self.model = FinancialModel.objects.create(
+            name='P2 Model',
+            owner=self.user,
+            project_type='manufacturing',
+        )
+
+    def test_be20_excel_import_is_disabled(self):
+        res = self.client.post('/api/models/import_as_calculated_model/', {'filename': 'test.xlsx', 'sheets': [{}]}, format='json')
+        self.assertEqual(res.status_code, 501, res.data)
+
+    def test_be21_scenario_calculate_rejects_get(self):
+        scenario = Scenario.objects.create(model=self.model, name='Base', scenario_type='base')
+        res = self.client.get(f'/api/scenarios/{scenario.id}/calculate/')
+        self.assertEqual(res.status_code, 405, res.data)
+
+    def test_be22_multiple_custom_scenarios_allowed(self):
+        s1 = Scenario.objects.create(model=self.model, name='Custom 1', scenario_type='custom')
+        s2 = Scenario.objects.create(model=self.model, name='Custom 2', scenario_type='custom')
+        self.assertNotEqual(s1.id, s2.id)
+
+    def test_be16_irr_handles_multiple_sign_changes(self):
+        engine = CalculationEngine()
+        # Cash flow with 2 sign changes: -100, +230, -132 => IRR roots at 10% and 20%
+        irr = engine._calculate_irr([-100.0, 230.0, -132.0])
+        self.assertIsNotNone(irr)
+        self.assertAlmostEqual(irr, 0.10, places=3)
+
+    def test_be18_exit_year_accepts_calendar_year(self):
+        engine = CalculationEngine()
+        macro = SimpleNamespace(base_year=2025, number_of_years=10)
+        self.assertEqual(engine._resolve_exit_year_index(SimpleNamespace(exit_year=2029), macro), 4)
+        self.assertEqual(engine._resolve_exit_year_index(SimpleNamespace(exit_year=5), macro), 4)
+
+    def test_be19_discount_rate_override_updates_valuation_and_macro(self):
+        scenario = Scenario.objects.create(model=self.model, name='Base', scenario_type='base')
+        MacroAssumptions.objects.create(
+            scenario=scenario,
+            exchange_rate_local_per_usd=1,
+            base_year=2025,
+            periodicity='Annually',
+            number_of_years=5,
+            local_inflation_rate=2,
+            foreign_inflation_rate=2,
+            longterm_target_inflation=2,
+            revenue_opex_escalation_usd=2,
+            discount_rate_wacc=10,
+            risk_free_rate=4,
+            benchmark_rate_value=5,
+            terminal_growth_rate=2,
+            contingency_buffer=0,
+        )
+        ExitValuation.objects.create(
+            scenario=scenario,
+            exit_year=5,
+            exit_multiple_ev_ebitda=6,
+            terminal_growth_rate_pct=2,
+            discount_rate_npv_pct=12,
+            target_irr_pct=15,
+            target_equity_irr_pct=15,
+            target_project_irr_pct=15,
+            payback_period_target_years=5,
+            minimum_moic=1.5,
+            transaction_costs_pct=3,
+            valuation_method='Multiple-based',
+        )
+        engine = CalculationEngine()
+        engine.scenario = scenario
+        engine._prepare_scenario({'discount_rate_adj': 2})
+        self.assertEqual(float(engine.macro.discount_rate_wacc), 12.0)
+        self.assertEqual(float(engine.valuation.discount_rate_npv_pct), 14.0)
+
+
 class CalculationEngineTestCase(TestCase):
     def setUp(self):
         self.user = User.objects.create_user(email='test@test.com', password='password')
@@ -867,7 +944,11 @@ class CalculationEngineTestCase(TestCase):
     def test_irr_is_not_reported_without_a_unique_root(self):
         engine = CalculationEngine()
         self.assertIsNone(engine._calculate_irr([100.0, 50.0, 25.0]))
-        self.assertIsNone(engine._calculate_irr([-100.0, 230.0, -132.0]))
+        self.assertIsNone(engine._calculate_irr([-100.0, -50.0, -25.0]))
+        # BE-16: multi-sign-change series now resolves to the closest real root (10%)
+        irr = engine._calculate_irr([-100.0, 230.0, -132.0])
+        self.assertIsNotNone(irr)
+        self.assertAlmostEqual(irr, 0.10, places=3)
 
     def test_npv_discounts_first_forecast_period_by_one_year(self):
         engine = CalculationEngine()

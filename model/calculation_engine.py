@@ -301,7 +301,8 @@ class CalculationEngine:
                 )
         if self.valuation.discount_rate_npv_pct <= -100:
             raise CalculationInputError("The project discount rate must be greater than -100%.")
-        if not 1 <= self.valuation.exit_year <= macro.number_of_years:
+        exit_index = self._resolve_exit_year_index(self.valuation, macro)
+        if not 0 <= exit_index < macro.number_of_years:
             raise CalculationInputError("Exit year must fall within the forecast horizon.")
         if not Decimal("0") <= self.valuation.transaction_costs_pct <= Decimal("100"):
             raise CalculationInputError("Exit transaction costs must be between 0% and 100%.")
@@ -401,10 +402,12 @@ class CalculationEngine:
             if self.capex.ffe_cost:
                 self.capex.ffe_cost *= (1 + adj)
                 
-        if 'discount_rate_adj' in overrides and self.macro:
+        if 'discount_rate_adj' in overrides:
             adj = Decimal(str(overrides['discount_rate_adj']))
-            if self.macro.discount_rate_wacc is not None:
+            if self.macro and self.macro.discount_rate_wacc is not None:
                 self.macro.discount_rate_wacc += adj
+            if self.valuation and self.valuation.discount_rate_npv_pct is not None:
+                self.valuation.discount_rate_npv_pct += adj
 
     def _prepare_for_json(self, data):
         """Recursively convert Decimal to float for JSON serialization"""
@@ -938,6 +941,16 @@ class CalculationEngine:
         }
 
         operations_year = self.project_info.operations_start_date.year
+        # BE-13: Capital allowances based on depreciable asset base (excluding land)
+        qualifying_cost = sum(
+            (s.asset_value for s in self.dep_schedules if s.asset_category != "land"),
+            Decimal("0"),
+        )
+        initial_allowance_pct = Decimal(str(getattr(tax, "initial_allowance_pct", None) or 0)) / Decimal("100")
+        annual_allowance_pct = Decimal(str(getattr(tax, "annual_allowance_pct", None) or 0)) / Decimal("100")
+        use_capital_allowances = (initial_allowance_pct > 0 or annual_allowance_pct > 0) and qualifying_cost > 0
+        tax_wdv = qualifying_cost
+
         losses = []
         income_tax = {}
         education_tax = {}
@@ -945,7 +958,16 @@ class CalculationEngine:
         net_income = {}
         for period in self.periods:
             year = int(period)
-            taxable_profit = ebt[period]
+            if use_capital_allowances and year >= operations_year and tax_wdv > 0:
+                if year == operations_year:
+                    allowance = min(tax_wdv, qualifying_cost * initial_allowance_pct)
+                else:
+                    allowance = min(tax_wdv, tax_wdv * annual_allowance_pct)
+                tax_wdv -= allowance
+                taxable_profit = ebt[period] + depreciation[period] - allowance
+            else:
+                taxable_profit = ebt[period]
+
             if taxable_profit < 0:
                 if tax.tax_loss_carryforward_years > 0:
                     losses.append([year, -taxable_profit])
@@ -963,7 +985,13 @@ class CalculationEngine:
                 losses = carryforward
                 taxable_profit = remaining
 
-            holiday_active = year < operations_year + tax.tax_holiday_years
+            # BE-14: Support explicit holiday start/end dates, falling back to holiday years
+            holiday_start = getattr(tax, "tax_holiday_start_date", None)
+            holiday_end = getattr(tax, "tax_holiday_end_date", None)
+            if holiday_start and holiday_end:
+                holiday_active = holiday_start.year <= year <= holiday_end.year
+            else:
+                holiday_active = year < operations_year + tax.tax_holiday_years
             holiday_rate = Decimal(str(getattr(tax, "tax_holiday_rate", None) or 0)) / Decimal("100")
             tax_rate = holiday_rate if holiday_active else tax.corporate_income_tax_rate / Decimal("100")
             income_tax[period] = (taxable_profit * tax_rate).quantize(Decimal("0.01"))
@@ -1092,6 +1120,7 @@ class CalculationEngine:
             ).quantize(Decimal('0.01'))
         dsra_deposits, dsra_releases, dsra_closing = {}, {}, {}
         prior_dsra_balance = Decimal('0')
+        cumulative_retained = Decimal('0')
 
         for period in self.periods:
             reserve_target = dsra_targets[period]
@@ -1109,21 +1138,34 @@ class CalculationEngine:
                 dsra_increase + dsra_release
             )
             
-            # Check for dividends (only if net_income > 0)
+            # BE-15: Check retained earnings, minimum cash, and DSCR lock-up before paying dividends
             net_income = income_statement['Net Income'].get(period, Decimal('0'))
+            retained_before_dividend = cumulative_retained + net_income
             dividend = Decimal('0')
-            if getattr(self, 'dividend_policy', None) and net_income > 0:
+            if getattr(self, 'dividend_policy', None) and net_income > 0 and retained_before_dividend > 0:
                 payout = self.dividend_policy.dividend_payout_ratio_pct / Decimal('100')
                 min_cash_req = self.dividend_policy.minimum_cash_before_dividend
-                potential_dividend = net_income * payout
+                min_dscr_req = Decimal(str(getattr(self.dividend_policy, 'minimum_dscr_for_dividend', None) or 0))
+                potential_dividend = min(net_income * payout, retained_before_dividend)
+                
+                # DSCR lock-up check
+                debt_service = (
+                    debt_schedule['Principal Repayment'].get(period, Decimal('0'))
+                    + debt_schedule['Interest Expense'].get(period, Decimal('0'))
+                )
+                dscr_ok = True
+                if debt_service > 0 and min_dscr_req > 0:
+                    cfads = cfo.get(period, Decimal('0')) + debt_schedule['Interest Expense'].get(period, Decimal('0'))
+                    dscr_ok = (cfads / debt_service) >= min_dscr_req
                 
                 # Available cash before equity = opening cash + net activities
                 available_cash = cash_balance + cash_needs
                 
-                if available_cash > max(min_cash_req, minimum_cash):
+                if dscr_ok and available_cash > max(min_cash_req, minimum_cash):
                     dividend = min(potential_dividend, available_cash - max(min_cash_req, minimum_cash))
             
             dividends_paid[period] = -dividend.quantize(Decimal('0.01'))
+            cumulative_retained = retained_before_dividend + dividends_paid[period]
             cash_needs += dividends_paid[period]  # Cash needs becomes more negative (or stays same)
             
             # If opening cash + cash_needs < 0, we need sponsor equity to plug the gap
@@ -1325,6 +1367,13 @@ class CalculationEngine:
         ratios["Debt-to-Equity"] = debt_to_equity
         return ratios
     
+    def _resolve_exit_year_index(self, valuation, macro) -> int:
+        """Accept either relative year (1..N) or calendar year (base_year..base_year+N-1)."""
+        raw = valuation.exit_year
+        if macro and raw >= macro.base_year:
+            return raw - macro.base_year
+        return raw - 1
+
     def _calculate_valuation(
         self, income_statement, cash_flow_statement, debt_schedule
     ) -> Dict[str, object]:
@@ -1335,7 +1384,7 @@ class CalculationEngine:
         tax_rate = float(
             (self.tax.corporate_income_tax_rate + self.tax.education_tax_pct) / Decimal("100")
         )
-        exit_index = params.exit_year - 1
+        exit_index = self._resolve_exit_year_index(params, self.macro)
         exit_period = self.periods[exit_index]
         discount_rate = float(params.discount_rate_npv_pct / Decimal("100"))
         if discount_rate <= -1:
@@ -1457,36 +1506,46 @@ class CalculationEngine:
         return npv
     
     def _calculate_irr(self, cash_flows: List[float]) -> Optional[float]:
-        """Return a unique IRR when a conventional single sign change has a bounded root."""
+        """BE-16: Solve IRR robustly, including cash-flow series with multiple sign changes."""
         nonzero = [flow for flow in cash_flows if flow != 0]
         if len(nonzero) < 2 or (all(flow > 0 for flow in nonzero) or all(flow < 0 for flow in nonzero)):
             return None
-        sign_changes = sum(
-            (nonzero[i] > 0) != (nonzero[i - 1] > 0)
-            for i in range(1, len(nonzero))
-        )
-        if sign_changes != 1:
-            return None
 
-        low, high = -0.99, 10.0
-        low_npv = self._calculate_npv(cash_flows, low)
-        high_npv = self._calculate_npv(cash_flows, high)
-        if low_npv == 0:
-            return low
-        if high_npv == 0:
-            return high
-        if (low_npv > 0) == (high_npv > 0):
+        # Sample a grid of rates to bracket roots (fine near realistic project returns)
+        grid = (
+            [r / 100.0 for r in range(-95, 100, 5)]
+            + [r / 10.0 for r in range(10, 50, 2)]
+            + [float(r) for r in range(5, 11)]
+        )
+        roots = []
+        prev_r = grid[0]
+        prev_npv = self._calculate_npv(cash_flows, prev_r)
+        if abs(prev_npv) < 1e-8:
+            roots.append(prev_r)
+
+        for r in grid[1:]:
+            curr_npv = self._calculate_npv(cash_flows, r)
+            if abs(curr_npv) < 1e-8:
+                roots.append(r)
+            elif (prev_npv > 0) != (curr_npv > 0):
+                low, high = prev_r, r
+                low_npv = prev_npv
+                for _ in range(120):
+                    mid = (low + high) / 2
+                    mid_npv = self._calculate_npv(cash_flows, mid)
+                    if abs(mid_npv) < 1e-8 or high - low < 1e-10:
+                        break
+                    if (mid_npv > 0) == (low_npv > 0):
+                        low, low_npv = mid, mid_npv
+                    else:
+                        high = mid
+                roots.append((low + high) / 2)
+            prev_r, prev_npv = r, curr_npv
+
+        if not roots:
             return None
-        for _ in range(200):
-            mid = (low + high) / 2
-            mid_npv = self._calculate_npv(cash_flows, mid)
-            if abs(mid_npv) < 1e-8 or high - low < 1e-10:
-                return mid
-            if (mid_npv > 0) == (low_npv > 0):
-                low, low_npv = mid, mid_npv
-            else:
-                high = mid
-        return (low + high) / 2
+        # Return the real root closest to a typical hurdle rate (10%) when multiple exist
+        return min(roots, key=lambda x: abs(x - 0.10))
     
     def _save_results(
         self, income_statement, balance_sheet, cash_flow_statement,
